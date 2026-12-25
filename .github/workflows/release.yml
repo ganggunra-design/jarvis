@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+        type: string
 
 permissions:
   contents: write
@@ -47,12 +54,12 @@ jobs:
       - name: Fetch Piper fa_IR voice and verify Persian fonts
         run: uv run python scripts/fetch_assets.py --voices fa_IR-amir-medium
 
-      - name: Resolve release version from git tag
+      - name: Resolve release version from git tag or manual input
         id: version
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
-          $ver = $tag.TrimStart("v")
+          $raw = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.version }}" } else { "${{ github.ref_name }}" }
+          $ver = $raw.TrimStart("v")
           echo "version=$ver" >> $env:GITHUB_OUTPUT
 
       - name: Build MineVoice with PyInstaller (--onedir)
@@ -77,8 +84,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem installer\Output\
 
+      - name: Upload Setup EXE as Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MineVoice-Setup-${{ steps.version.outputs.version }}
+          path: installer/Output/MineVoice-Setup-*.exe
+
       - name: Publish GitHub Release with Setup EXE
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.version.outputs.version }}
           generate_release_notes: true
           files: installer/Output/MineVoice-Setup-*.exe

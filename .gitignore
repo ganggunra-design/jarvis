@@ -1,0 +1,29 @@
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+*.spec.bak
+installer/Output/
+
+# Downloaded large voice/STT models (fetched at build or first run)
+assets/voices/*.onnx
+assets/voices/*.onnx.json
+models/
+
+# Local data & logs
+.env
+*.log
+*.db
+*.sqlite*
+
+# AI Studio / Node / Playwright temporary artifacts
+node_modules/
+.playwright-cli/
+.DS_Store
+Thumbs.db

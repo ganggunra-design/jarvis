@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Install optional Windows wake-word engine
+        run: uv pip install openwakeword
+
+      - name: Run lint and formatting checks
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Run test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONUTF8: "1"
+        run: uv run pytest
+
+      - name: Fetch Piper fa_IR voice and verify Persian fonts
+        run: uv run python scripts/fetch_assets.py --voices fa_IR-amir-medium
+
+      - name: Resolve release version from git tag
+        id: version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart("v")
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build MineVoice with PyInstaller (--onedir)
+        env:
+          MINEVOICE_VERSION: ${{ steps.version.outputs.version }}
+        run: uv run pyinstaller packaging/MineVoice.spec --noconfirm
+
+      - name: Smoke test built MineVoice.exe
+        shell: pwsh
+        run: |
+          .\dist\MineVoice\MineVoice.exe --no-ui --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y
+
+      - name: Build Windows installer EXE
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "/DMyAppVersion=${{ steps.version.outputs.version }}" installer\MineVoice.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem installer\Output\
+
+      - name: Publish GitHub Release with Setup EXE
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: installer/Output/MineVoice-Setup-*.exe

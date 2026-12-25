@@ -1,0 +1,6 @@
+{
+  "name": "MineVoice",
+  "description": "Persian-first Windows 10/11 desktop voice assistant and autonomous hands-free computer-use agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

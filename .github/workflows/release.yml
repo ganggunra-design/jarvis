@@ -19,6 +19,8 @@ jobs:
   build-and-release:
     runs-on: windows-latest
     timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -71,7 +73,9 @@ jobs:
       - name: Smoke test built MineVoice.exe
         shell: pwsh
         run: |
-          .\dist\MineVoice\MineVoice.exe --no-ui --version
+          .\dist\MineVoice\MineVoice.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\MineVoice\MineVoice.exe --no-ui
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install Inno Setup

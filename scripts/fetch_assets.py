@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 from fontTools.ttLib import TTFont
@@ -27,6 +28,9 @@ def verify_fonts(fonts_dir: Path) -> None:
 
 def main() -> int:
     """Download default Piper Persian voice into assets/voices and verify fonts."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description="Prepare MineVoice build assets.")
     parser.add_argument(
         "--voices",

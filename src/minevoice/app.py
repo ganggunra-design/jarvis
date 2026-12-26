@@ -88,6 +88,9 @@ def load_persian_fonts(paths: AppPaths) -> str | None:
 
 def run_application(argv: list[str] | None = None) -> int:
     """Run MineVoice in GUI, CLI (--no-ui), or subcommand mode."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 

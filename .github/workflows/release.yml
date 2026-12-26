@@ -18,6 +18,7 @@ permissions:
 jobs:
   build-and-release:
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -49,7 +50,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONUTF8: "1"
-        run: uv run pytest
+        run: uv run pytest -v
 
       - name: Fetch Piper fa_IR voice and verify Persian fonts
         run: uv run python scripts/fetch_assets.py --voices fa_IR-amir-medium

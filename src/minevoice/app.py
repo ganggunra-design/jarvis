@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -56,13 +57,14 @@ def install_global_excepthook(log_file: Path) -> None:
         logger.critical("Unhandled fatal exception:\n%s", details)
         message = f"{STRINGS['fatal_crash_prefix']} {log_file}"
         print(message, file=sys.stderr)
-        try:
-            from PySide6.QtWidgets import QApplication, QMessageBox
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen" and "pytest" not in sys.modules:
+            try:
+                from PySide6.QtWidgets import QApplication, QMessageBox
 
-            if QApplication.instance() is not None:
-                QMessageBox.critical(None, STRINGS["app_title"], message)
-        except Exception:
-            pass
+                if QApplication.instance() is not None:
+                    QMessageBox.critical(None, STRINGS["app_title"], message)
+            except Exception:
+                pass
 
     sys.excepthook = _excepthook
 

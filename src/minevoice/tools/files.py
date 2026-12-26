@@ -16,29 +16,19 @@ from minevoice.tools.registry import ToolResult, tool
 
 FileOp = Literal["read", "write", "delete"]
 
-_SYSTEM_DIR_MARKERS = (
-    "\\windows",
-    "\\program files",
-    "\\program files (x86)",
-    "\\system32",
-    "\\syswow64",
-    "/etc",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/boot",
+_WINDOWS_SYSTEM_DIRS = frozenset(
+    {"windows", "program files", "program files (x86)", "system32", "syswow64"}
 )
+_POSIX_ROOT_SYSTEM_DIRS = frozenset({"etc", "usr", "bin", "sbin", "boot"})
 
 
 def is_protected_system_path(path: Path) -> bool:
     """Return True if path points into protected OS system directories."""
-    resolved = str(path.expanduser().resolve()).lower()
-    for marker in _SYSTEM_DIR_MARKERS:
-        if marker in resolved:
-            return True
-    # Protect Windows root drive root directories (e.g. C:\Windows)
-    parts = [p.lower() for p in path.expanduser().resolve().parts]
-    return any(p in {"windows", "system32", "program files", "program files (x86)"} for p in parts)
+    resolved = path.expanduser().resolve()
+    parts = [p.lower() for p in resolved.parts]
+    if any(part in _WINDOWS_SYSTEM_DIRS for part in parts):
+        return True
+    return len(parts) >= 2 and parts[1] in _POSIX_ROOT_SYSTEM_DIRS
 
 
 def classify_file_operation(path: Path, op: FileOp) -> tuple[bool, bool, str]:

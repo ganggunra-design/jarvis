@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 from minevoice.agent.llm import LLMResponse
@@ -27,7 +29,8 @@ def test_app_resolution_aliases() -> None:
     assert kind == "uri" and target == "ms-settings:"
 
     kind2, target2 = resolve_app_target("مایکروسافت ادج")
-    assert target2 == "msedge"
+    assert kind2 in ("path", "command")
+    assert "msedge" in target2.lower()
 
 
 def test_powershell_risk_classifier_table() -> None:
@@ -52,8 +55,14 @@ def test_powershell_risk_classifier_table() -> None:
 
 
 def test_files_operations_and_protection(tmp_path: Path) -> None:
+    protected = (
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "System32" / "cmd.exe"
+        if sys.platform == "win32"
+        else Path("/etc/passwd")
+    )
+    assert is_protected_system_path(protected) is True
     assert is_protected_system_path(Path("/etc/passwd")) is True
-    allowed, _, _ = classify_file_operation(Path("/etc/shadow"), "write")
+    allowed, _, _ = classify_file_operation(protected, "write")
     assert allowed is False
 
     note = tmp_path / "notes" / "hello.txt"

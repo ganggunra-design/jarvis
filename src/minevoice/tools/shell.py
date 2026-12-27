@@ -38,6 +38,17 @@ _READ_ONLY_CMDLETS = {
     "get-computerinfo",
     "get-netipaddress",
     "get-netconnectionprofile",
+    "get-netadapter",
+    "get-disk",
+    "get-volume",
+    "get-uptime",
+    "ipconfig",
+    "whoami",
+    "hostname",
+    "systeminfo",
+    "tasklist",
+    "ping",
+    "nslookup",
     "winget",
 }
 

@@ -6,11 +6,13 @@ import contextlib
 import logging
 import threading
 import time
+from typing import Any
 
 from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,6 +42,7 @@ from minevoice.tools.ask_user import get_ask_coordinator
 from minevoice.tools.catalog import build_default_registry
 from minevoice.tools.computer import trigger_emergency_stop, type_text
 from minevoice.tools.reminders import ReminderManager, set_reminder_manager
+from minevoice.tools.system import record_external_foreground_hwnd
 from minevoice.ui.bubbles import ChatTranscriptView
 from minevoice.ui.confirm_dialog import ConfirmActionDialog
 from minevoice.ui.orb import VoiceOrb
@@ -70,6 +73,10 @@ class _EventBridge(QObject):
     """Marshals background thread EventBus messages onto the Qt GUI thread."""
 
     event_received = Signal(object)
+    voice_utterance_received = Signal(str)
+    resume_listen_requested = Signal()
+    confirm_dialog_requested = Signal(object, object, object)
+    ask_dialog_requested = Signal(object, object, object)
 
 
 class MineVoiceMainWindow(QWidget):
@@ -88,8 +95,10 @@ class MineVoiceMainWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._drag_origin: QPoint | None = None
         self._expanded = False
@@ -196,6 +205,7 @@ class MineVoiceMainWindow(QWidget):
         orb_center.setContentsMargins(0, 0, 0, 0)
         orb_center.addStretch(1)
         self.orb = VoiceOrb(self.orb_dock, size=128)
+        self.orb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         orb_center.addWidget(self.orb)
         orb_center.addStretch(1)
         dock_layout.addLayout(orb_center)
@@ -210,17 +220,20 @@ class MineVoiceMainWindow(QWidget):
         self.expand_btn = QPushButton("گفتگو", self.mini_bar)
         self.expand_btn.setToolTip("باز کردن پنل گفتگو و تایپ")
         self.expand_btn.setFixedSize(46, 26)
+        self.expand_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.expand_btn.setStyleSheet(_CIRCLE_BTN_STYLE)
         self.expand_btn.clicked.connect(self.toggle_expanded)
 
         self.orb_settings_btn = QPushButton("تنظیمات", self.mini_bar)
         self.orb_settings_btn.setToolTip("باز کردن مرکز تنظیمات یکپارچه")
         self.orb_settings_btn.setFixedSize(54, 26)
+        self.orb_settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.orb_settings_btn.setStyleSheet(_CIRCLE_BTN_STYLE)
 
         self.orb_stop_btn = QPushButton("توقف", self.mini_bar)
         self.orb_stop_btn.setToolTip("توقف فوری (Esc)")
         self.orb_stop_btn.setFixedSize(44, 26)
+        self.orb_stop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.orb_stop_btn.setStyleSheet(
             "QPushButton { background-color: rgba(220, 38, 38, 220); color: #ffffff; "
             "border: none; border-radius: 13px; font-size: 11px; }"
@@ -250,7 +263,11 @@ class MineVoiceMainWindow(QWidget):
             return
         old_bottom = self.y() + self.height()
         old_left = self.x()
+        was_visible = self.isVisible()
         self._expanded = expanded
+        self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, not expanded)
+        if was_visible:
+            self.show()
         self.card.setVisible(expanded)
         self.expand_btn.setText("بستن" if expanded else "گفتگو")
 
@@ -367,6 +384,7 @@ class MineVoiceController:
             db=self.db,
             event_bus=event_bus,
             session_id=self.db.latest_session_id(),
+            on_voice_utterance=self._handle_live_voice_utterance,
         )
         self.reminder_mgr = ReminderManager(
             db=self.db,
@@ -378,11 +396,16 @@ class MineVoiceController:
         self.window = MineVoiceMainWindow()
         self._active_settings_dialog: SettingsDialog | None = None
         self._active_confirm_dialog: ConfirmActionDialog | None = None
+        self._active_ask_answer_cb: Any = None
         self._dictate_next = False
         self._latest_release: ReleaseInfo | None = None
 
         self._bridge = _EventBridge()
         self._bridge.event_received.connect(self._handle_ui_event)
+        self._bridge.voice_utterance_received.connect(self._dispatch_voice_utterance_on_ui)
+        self._bridge.resume_listen_requested.connect(self._schedule_resume_rest_listening)
+        self._bridge.confirm_dialog_requested.connect(self._show_confirm_dialog_on_ui)
+        self._bridge.ask_dialog_requested.connect(self._show_ask_dialog_on_ui)
         self.event_bus.subscribe(self._bridge.event_received.emit)
 
         get_confirmation_coordinator().set_handler(self._confirm_via_dialog)
@@ -432,6 +455,11 @@ class MineVoiceController:
         self._idle_timer = QTimer(self.window)
         self._idle_timer.timeout.connect(self.stt.unload_if_idle)
         self._idle_timer.start(30_000)
+
+        # Track last external active OS window continuously so clicking Orb never steals context
+        self._fg_tracker_timer = QTimer(self.window)
+        self._fg_tracker_timer.timeout.connect(record_external_foreground_hwnd)
+        self._fg_tracker_timer.start(700)
 
         self._capturer: AudioCapturer | None = None
         self._listen_thread: threading.Thread | None = None
@@ -584,10 +612,40 @@ class MineVoiceController:
             return
         threading.Thread(target=self._run_agent_turn_bg, args=(text,), daemon=True).start()
 
+    def _handle_live_voice_utterance(self, utterance: str) -> bool:
+        """Route live spoken transcript fragments safely to the Qt GUI thread."""
+        cleaned = utterance.strip()
+        if not cleaned:
+            return False
+        has_confirm = self._active_confirm_dialog is not None
+        has_ask = self._active_ask_answer_cb is not None
+        has_stop = any(w in cleaned for w in ("توقف کامل", "قطع کن", "بس کن")) and (
+            len(cleaned.split()) <= 3
+        )
+        if has_confirm or has_ask or has_stop:
+            self._bridge.voice_utterance_received.emit(cleaned)
+            return True
+        return False
+
+    def _dispatch_voice_utterance_on_ui(self, cleaned: str) -> None:
+        if self._active_confirm_dialog is not None:
+            self._active_confirm_dialog.handle_voice_utterance(cleaned)
+            return
+        if self._active_ask_answer_cb is not None:
+            self._active_ask_answer_cb(cleaned)
+            return
+        if (
+            any(w in cleaned for w in ("توقف کامل", "قطع کن", "بس کن"))
+            and len(cleaned.split()) <= 3
+        ):
+            self.stop_active_work()
+
     def _run_agent_turn_bg(self, text: str) -> None:
         reply = self.agent_loop.run_turn(text)
         if reply:
             self._speak_async(reply)
+        elif self.settings.always_listen and not self._manual_stop_requested:
+            self._bridge.resume_listen_requested.emit()
 
     def _speak_async(self, text: str) -> None:
         if self.settings.is_live_audio_mode():
@@ -601,8 +659,23 @@ class MineVoiceController:
                 logger.debug("TTS playback skipped/failed: %s", exc)
             finally:
                 self.event_bus.emit(EventType.STATE_CHANGED, state="idle")
+                if self.settings.always_listen and not self._manual_stop_requested:
+                    self._bridge.resume_listen_requested.emit()
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def _schedule_resume_rest_listening(self) -> None:
+        QTimer.singleShot(150, self._resume_rest_listening_if_needed)
+
+    def _resume_rest_listening_if_needed(self) -> None:
+        if (
+            self.settings.always_listen
+            and not self.settings.is_live_audio_mode()
+            and not self._listening
+            and not self._manual_stop_requested
+            and self._active_confirm_dialog is None
+        ):
+            self.toggle_listening()
 
     def toggle_listening(self) -> None:
         """Toggle microphone listening on/off (native audio stream for Gemini Live, STT otherwise)."""
@@ -707,6 +780,9 @@ class MineVoiceController:
         self._manual_stop_requested = False
         if self._capturer is not None:
             self._capturer.stop()
+        if self._active_confirm_dialog is not None:
+            with contextlib.suppress(Exception):
+                self._active_confirm_dialog.reject()
         self.tts.stop()
         self.agent_loop.cancel()
         self.gemini_live.stop_all()
@@ -718,33 +794,94 @@ class MineVoiceController:
     def _confirm_via_dialog(self, req: ConfirmationRequest) -> bool:
         result_box: list[bool] = [False]
         done = threading.Event()
-
-        def _show() -> None:
-            dlg = ConfirmActionDialog(
-                action=req.action,
-                details=req.details,
-                risk=req.risk,
-                timeout_sec=int(req.timeout_sec),
-                parent=self.window,
-            )
-            self._active_confirm_dialog = dlg
-            self._speak_async(f"آیا تأیید می‌کنید: {req.action}؟ بگویید بله یا لغو.")
-            accepted = dlg.exec() == ConfirmActionDialog.DialogCode.Accepted
-            self._active_confirm_dialog = None
-            result_box[0] = accepted
-            done.set()
-
-        QTimer.singleShot(0, _show)
+        self._bridge.confirm_dialog_requested.emit(req, result_box, done)
         done.wait(timeout=req.timeout_sec + 5)
         return result_box[0]
+
+    def _show_confirm_dialog_on_ui(
+        self, req: ConfirmationRequest, result_box: list[bool], done: threading.Event
+    ) -> None:
+        dlg = ConfirmActionDialog(
+            action=req.action,
+            details=req.details,
+            risk=req.risk,
+            timeout_sec=int(req.timeout_sec),
+            parent=self.window,
+        )
+        self._active_confirm_dialog = dlg
+        self._speak_async(f"آیا تأیید می‌کنید: {req.action}؟ بگویید بله یا لغو.")
+        accepted = dlg.exec() == ConfirmActionDialog.DialogCode.Accepted
+        self._active_confirm_dialog = None
+        result_box[0] = accepted
+        done.set()
 
     def _ask_via_ui(self, req: object) -> str:
         from minevoice.tools.ask_user import AskUserRequest
 
         assert isinstance(req, AskUserRequest)
         self.event_bus.emit(EventType.USER_MESSAGE, text=f"[پرسش] {req.question}")
+        result_box: list[str] = [""]
+        done = threading.Event()
+        self._bridge.ask_dialog_requested.emit(req, result_box, done)
+        done.wait(timeout=req.timeout_sec + 5)
+        return result_box[0] or "پاسخی دریافت نشد."
+
+    def _show_ask_dialog_on_ui(
+        self, req: object, result_box: list[str], done: threading.Event
+    ) -> None:
+        from minevoice.tools.ask_user import AskUserRequest
+
+        assert isinstance(req, AskUserRequest)
+        dlg = QDialog(self.window)
+        dlg.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        dlg.setWindowTitle("پرسش ماین‌ویس")
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        dlg.setStyleSheet(
+            "QDialog { background-color: #0b1120; color: #f8fafc; }"
+            "QLabel { color: #e2e8f0; }"
+            "QLineEdit { background-color: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 7px; }"
+            "QPushButton { background-color: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 7px 12px; }"
+            "QPushButton:hover { background-color: #0284c7; }"
+        )
+        layout = QVBoxLayout(dlg)
+        lbl = QLabel(req.question, dlg)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet("font-size: 13.5px; font-weight: bold;")
+        layout.addWidget(lbl)
+
+        if req.options:
+            opt_row = QHBoxLayout()
+            for opt in req.options[:5]:
+                btn = QPushButton(opt, dlg)
+
+                def _pick(_checked: bool = False, val: str = opt) -> None:
+                    result_box[0] = val
+                    dlg.accept()
+
+                btn.clicked.connect(_pick)
+                opt_row.addWidget(btn)
+            layout.addLayout(opt_row)
+
+        entry = QLineEdit(dlg)
+        entry.setPlaceholderText("پاسخ خود را بنویسید یا با صدا بگویید…")
+        layout.addWidget(entry)
+
+        ok_btn = QPushButton("ارسال پاسخ", dlg)
+        ok_btn.clicked.connect(
+            lambda: (result_box.__setitem__(0, entry.text().strip()), dlg.accept())
+        )
+        entry.returnPressed.connect(ok_btn.click)
+        layout.addWidget(ok_btn)
+
+        def _on_voice(txt: str) -> None:
+            result_box[0] = txt
+            dlg.accept()
+
+        self._active_ask_answer_cb = _on_voice
         self._speak_async(req.question)
-        return "تایید"
+        dlg.exec()
+        self._active_ask_answer_cb = None
+        done.set()
 
     def _handle_ui_event(self, event: AgentEvent) -> None:
         etype = event.type
@@ -752,7 +889,9 @@ class MineVoiceController:
         if etype == EventType.STATE_CHANGED:
             state = str(data.get("state", "idle"))
             self.window.set_state(state)
-            if state == "idle":
+            if self.settings.is_live_audio_mode() and self.gemini_live.is_mic_streaming:
+                self.window.talk_btn.setText("توقف صحبت زنده")
+            elif state == "idle":
                 self.window.talk_btn.setText("صحبت")
         elif etype == EventType.AUDIO_LEVEL:
             self.window.orb.set_audio_level(float(data.get("level", 0.0)))

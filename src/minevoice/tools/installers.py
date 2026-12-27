@@ -12,6 +12,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import httpx
@@ -296,6 +297,52 @@ def winget_upgrade(package_id: str, ctx: ToolContext | None = None) -> ToolResul
     return ToolResult(ok=(code == 0), output=out[-1500:], error=None if code == 0 else out[-1500:])
 
 
+def _infer_download_filename(url: str, final_url: str, headers: Any) -> str:
+    """Resolve real filename from Content-Disposition header, final redirect URL, or fallback."""
+    cd = ""
+    if headers is not None:
+        with contextlib.suppress(Exception):
+            cd = str(headers.get("content-disposition", "") or "")
+    if cd:
+        match_star = re.search(r"filename\*\s*=\s*UTF-8''([^;\r\n]+)", cd, re.I)
+        if match_star:
+            from urllib.parse import unquote
+
+            cand = Path(unquote(match_star.group(1).strip().strip('"'))).name
+            if cand:
+                return cand
+        match_plain = re.search(r'filename\s*=\s*"?([^";\r\n]+)"?', cd, re.I)
+        if match_plain:
+            cand = Path(match_plain.group(1).strip()).name
+            if cand:
+                return cand
+
+    for candidate_url in (final_url, url):
+        name = Path(urlparse(candidate_url).path).name
+        if name and "." in name:
+            return name
+    raw_name = Path(urlparse(final_url or url).path).name
+    return raw_name or "installer.exe"
+
+
+def _ensure_installer_extension(dest_path: Path) -> Path:
+    """Rename download without valid installer suffix if binary magic bytes identify EXE or MSI."""
+    if dest_path.suffix.lower() in _ALLOWED_INSTALLER_EXTS or not dest_path.exists():
+        return dest_path
+    with contextlib.suppress(OSError), dest_path.open("rb") as handle:
+        head = handle.read(8)
+    new_suffix = ""
+    if head.startswith(b"MZ"):
+        new_suffix = ".exe"
+    elif head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        new_suffix = ".msi"
+    if not new_suffix:
+        return dest_path
+    renamed = dest_path.with_name(f"{dest_path.name}{new_suffix}")
+    dest_path.replace(renamed)
+    return renamed
+
+
 @tool(
     name="web_download",
     description_fa="دانلود امن فایل نصبی از وب با بررسی دامنه و امضای دیجیتال",
@@ -317,12 +364,12 @@ def web_download(
 
     target_dir = Path(dest_dir).expanduser().resolve() if dest_dir else get_paths().downloads_dir
     target_dir.mkdir(parents=True, exist_ok=True)
-    filename = Path(urlparse(url).path).name or "installer.exe"
-    dest_path = target_dir / filename
 
     try:
         with httpx.stream("GET", url, follow_redirects=True, timeout=60.0) as resp:
             resp.raise_for_status()
+            filename = _infer_download_filename(url, str(resp.url), resp.headers)
+            dest_path = target_dir / filename
             tmp = dest_path.with_suffix(dest_path.suffix + ".part")
             downloaded = 0
             with tmp.open("wb") as handle:
@@ -335,6 +382,7 @@ def web_download(
                     if ctx is not None and ctx.on_progress is not None:
                         ctx.on_progress(f"دریافت شد: {downloaded // 1024} کیلوبایت")
             tmp.replace(dest_path)
+            dest_path = _ensure_installer_extension(dest_path)
     except Exception as exc:
         return ToolResult(ok=False, output="", error=f"خطا در دانلود فایل: {exc}")
 
@@ -389,6 +437,9 @@ def run_installer(
     args_list = [arg for arg in silent_args.split() if arg]
     if inst_path.suffix.lower() == ".msi":
         cmd = ["msiexec", "/i", str(inst_path), "/qn", "/norestart", *args_list]
+    elif inst_path.suffix.lower() in (".msix", ".appx"):
+        escaped = str(inst_path).replace("'", "''")
+        cmd = ["powershell.exe", "-NoProfile", "-Command", f"Add-AppxPackage -Path '{escaped}'"]
     else:
         cmd = [str(inst_path), *args_list]
 
@@ -420,16 +471,24 @@ def run_installer(
 def verify_installed(name: str) -> ToolResult:
     """Verify an app is installed and executable."""
     kind, target = resolve_app_target(name)
-    if kind in ("path", "shortcut"):
+    if kind in ("path", "shortcut", "uwp"):
         return ToolResult(ok=True, output=f"برنامه «{name}» در {target} پیدا شد و آماده‌ی اجراست.")
     if sys.platform == "win32" and shutil.which("winget"):
         code, out = _run_winget(["list", "--query", name], timeout_sec=20)
         if code == 0 and name.lower() in out.lower():
             return ToolResult(ok=True, output=f"نصب «{name}» در winget تأیید شد.")
     if os.name == "nt":
-        # Check VS Code / common user-local paths
-        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-        cand = local_app / "Programs" / name
-        if cand.exists():
-            return ToolResult(ok=True, output=f"پوشه‌ی برنامه در {cand} موجود است.")
+        needle = name.strip().lower()
+        roots = [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs",
+            Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")),
+            Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")),
+        ]
+        for root in roots:
+            if not root.exists():
+                continue
+            with contextlib.suppress(OSError):
+                for entry in root.iterdir():
+                    if entry.is_dir() and needle in entry.name.lower():
+                        return ToolResult(ok=True, output=f"پوشه‌ی برنامه در {entry} موجود است.")
     return ToolResult(ok=False, output="", error=f"برنامه‌ی «{name}» هنوز در سیستم تأیید نشد.")

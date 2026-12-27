@@ -56,15 +56,45 @@ class ParsedReminderTime:
     label_fa: str
 
 
+_PERSIAN_NUMBER_WORDS: tuple[tuple[str, str], ...] = (
+    ("چهل و پنج", "45"),
+    ("پانزده", "15"),
+    ("پونزده", "15"),
+    ("دوازده", "12"),
+    ("یازده", "11"),
+    ("شصت", "60"),
+    ("چهل", "40"),
+    ("بیست", "20"),
+    ("چهار", "4"),
+    ("پنج", "5"),
+    ("هفت", "7"),
+    ("هشت", "8"),
+    ("یک", "1"),
+    ("یه", "1"),
+    ("دو", "2"),
+    ("سه", "3"),
+    ("شش", "6"),
+    ("نه", "9"),
+    ("ده", "10"),
+)
+
+
+def _normalize_number_words(text: str) -> str:
+    out = text
+    for word, digit in _PERSIAN_NUMBER_WORDS:
+        out = re.sub(rf"(?<!\w){re.escape(word)}(?!\w|\s*شنبه)", digit, out)
+    return out
+
+
 def _extract_clock(text: str) -> tuple[int, int] | None:
-    match = re.search(r"(?:ساعت\s*)?(\d{1,2})(?::(\d{2}))?", text)
+    match = re.search(r"(?:ساعت\s*)?(\d{1,2})(?::(\d{2}))?(?:\s*و\s*نیم)?", text)
     if not match:
         return None
     hour = int(match.group(1))
-    minute = int(match.group(2) or 0)
+    minute = 30 if ("و نیم" in text and not match.group(2)) else int(match.group(2) or 0)
     if hour > 23 or minute > 59:
         return None
-    if any(p in text for p in ("عصر", "بعدازظهر", "بعد از ظهر", "شب")) and 1 <= hour <= 11:
+    if any(p in text for p in ("عصر", "بعدازظهر", "بعد از ظهر", "شب", "امشب")) and 1 <= hour <= 11:
         hour += 12
     return hour, minute
 
@@ -77,7 +107,7 @@ def parse_persian_datetime(
     """Parse colloquial Persian time expressions into an absolute datetime or cron rule."""
     ref = now or datetime.now()
     cleaned = to_ascii_digits(normalize_persian_chars(phrase))
-    cleaned_zwnj = cleaned.replace("\u200c", " ")
+    cleaned_zwnj = _normalize_number_words(cleaned.replace("\u200c", " "))
 
     # 1. Recurring daily: "هر روز ساعت ۸" / "هر شب ساعت ۲۲" / "هر روز صبح"
     if "هر روز" in cleaned_zwnj or "هر شب" in cleaned_zwnj or "هر صبح" in cleaned_zwnj:
@@ -100,7 +130,13 @@ def parse_persian_datetime(
             label_fa=f"هر روز ساعت {hour:02d}:{minute:02d}",
         )
 
-    # 2. Relative durations: "نیم ساعت دیگه", "یک ربع دیگه", "۲۰ دقیقه دیگه", "۲ ساعت دیگه"
+    # 2. Relative durations & quick timers: "۱۰ ثانیه دیگه", "نیم ساعت دیگه", "۲۰ دقیقه", "۲ ساعت دیگه"
+    rel_sec = re.search(r"(\d+)\s*ثانیه", cleaned_zwnj)
+    if rel_sec:
+        secs = max(5, int(rel_sec.group(1)))
+        target = ref + timedelta(seconds=secs)
+        return ParsedReminderTime(target, False, None, f"{secs} ثانیه‌ی دیگر")
+
     if "نیم ساعت" in cleaned_zwnj:
         target = ref + timedelta(minutes=30)
         return ParsedReminderTime(target, False, None, "۳۰ دقیقه‌ی دیگر")
@@ -114,7 +150,7 @@ def parse_persian_datetime(
         target = ref + timedelta(minutes=mins)
         return ParsedReminderTime(target, False, None, f"{mins} دقیقه‌ی دیگر")
 
-    rel_hour = re.search(r"(\d+)\s*ساعت\s*(?:دیگه|دیگر|بعد)", cleaned_zwnj)
+    rel_hour = re.search(r"(\d+)\s*ساعت\s*(?:دیگه|دیگر|بعد)?", cleaned_zwnj)
     if rel_hour:
         hrs = max(1, int(rel_hour.group(1)))
         target = ref + timedelta(hours=hrs)
@@ -129,13 +165,13 @@ def parse_persian_datetime(
         )
         return ParsedReminderTime(target, False, None, f"{days} روز دیگر")
 
-    # 3. Day offset ("امروز", "فردا", "پس فردا") or weekday ("سه‌شنبه صبح")
+    # 3. Day offset ("امروز", "امشب", "فردا", "پس فردا") or weekday ("سه‌شنبه صبح")
     day_offset: int | None = None
     if "پس فردا" in cleaned_zwnj or "پس‌فردا" in cleaned:
         day_offset = 2
     elif "فردا" in cleaned_zwnj:
         day_offset = 1
-    elif "امروز" in cleaned_zwnj:
+    elif "امروز" in cleaned_zwnj or "امشب" in cleaned_zwnj:
         day_offset = 0
     else:
         for name, wd in sorted(_PERSIAN_WEEKDAYS.items(), key=lambda x: len(x[0]), reverse=True):
@@ -146,13 +182,13 @@ def parse_persian_datetime(
                 day_offset = delta
                 break
 
-    default_hour = 9
-    for period, h in _PERIOD_DEFAULT_HOUR.items():
-        if period in cleaned_zwnj:
-            default_hour = h
-            break
+    default_hour = 21 if "امشب" in cleaned_zwnj else 9
+    if "امشب" not in cleaned_zwnj:
+        for period, h in _PERIOD_DEFAULT_HOUR.items():
+            if period in cleaned_zwnj:
+                default_hour = h
+                break
 
-    # Extract clock carefully only after removing weekday numbers? Weekdays have no digits except nothing.
     clock = _extract_clock(cleaned_zwnj)
     if day_offset is not None:
         hour, minute = clock if clock is not None else (default_hour, 0)

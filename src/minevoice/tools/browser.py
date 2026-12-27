@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import logging
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -134,6 +135,63 @@ class BrowserManager:
             future = self._executor.submit(_task)
             return future.result(timeout=timeout_sec)
 
+    def peek_active_page_info(self) -> dict[str, Any] | None:
+        """Return currently open Playwright page title/url without launching a browser."""
+        if self._page is None:
+            return None
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+
+            def _peek() -> dict[str, Any] | None:
+                if self._page is None or self._page.is_closed():
+                    return None
+                pages = self._context.pages if self._context else []
+                return {
+                    "title": self._page.title(),
+                    "url": self._page.url,
+                    "tab_count": len(pages),
+                }
+
+            fut = self._executor.submit(_peek)
+            return fut.result(timeout=1.5)
+        except Exception:
+            return None
+        finally:
+            self._lock.release()
+
+    def close_active_tab(self) -> dict[str, Any] | None:
+        """Close the active tab inside the managed Playwright browser if open."""
+        if self._page is None:
+            return None
+
+        def _close_tab() -> dict[str, Any] | None:
+            if self._page is None or self._page.is_closed():
+                return None
+            closed_title = ""
+            with contextlib.suppress(Exception):
+                closed_title = self._page.title()
+            self._page.close()
+            pages = self._context.pages if self._context else []
+            self._page = pages[-1] if pages else None
+            rem_title = ""
+            rem_url = ""
+            if self._page is not None:
+                with contextlib.suppress(Exception):
+                    rem_title = self._page.title()
+                    rem_url = self._page.url
+            return {
+                "closed": closed_title or "تب قبلی",
+                "remaining_title": rem_title,
+                "remaining_url": rem_url,
+            }
+
+        with self._lock:
+            fut = self._executor.submit(_close_tab)
+            with contextlib.suppress(Exception):
+                return fut.result(timeout=5.0)
+        return None
+
     def close(self) -> None:
         """Close the persistent browser context cleanly."""
 
@@ -170,25 +228,29 @@ def _channel_from_ctx(ctx: ToolContext | None) -> str | None:
 
 @tool(
     name="browser_open",
-    description_fa="باز کردن یک نشانی اینترنتی در مرورگر واقعی و قابل دیدن",
-    description_en="Open a URL in the persistent visible browser window.",
+    description_fa="باز کردن یک نشانی اینترنتی در مرورگر واقعی و قابل دیدن (در تب فعلی یا تب جدید)",
+    description_en="Open a URL in the persistent visible browser window (same tab or new_tab=true).",
     risk="read",
     tags=("browser",),
     timeout_sec=40.0,
 )
-def browser_open(url: str, ctx: ToolContext | None = None) -> ToolResult:
+def browser_open(url: str, new_tab: bool = False, ctx: ToolContext | None = None) -> ToolResult:
     """Open a URL in the persistent browser."""
     cleaned = url.strip()
     if not cleaned.startswith(("http://", "https://")):
         cleaned = f"https://{cleaned}"
+
+    def _op(page: Any) -> dict[str, str]:
+        target_page = page
+        if new_tab and _BROWSER_MANAGER._context is not None:
+            target_page = _BROWSER_MANAGER._context.new_page()
+            target_page.set_default_timeout(20_000)
+            _BROWSER_MANAGER._page = target_page
+        target_page.goto(cleaned, wait_until="domcontentloaded")
+        return {"title": target_page.title(), "url": target_page.url}
+
     try:
-        info = _BROWSER_MANAGER.run(
-            lambda page: (
-                page.goto(cleaned, wait_until="domcontentloaded"),
-                {"title": page.title(), "url": page.url},
-            )[1],
-            channel=_channel_from_ctx(ctx),
-        )
+        info = _BROWSER_MANAGER.run(_op, channel=_channel_from_ctx(ctx))
         return ToolResult(
             ok=True, output=f"صفحه «{info['title']}» باز شد ({info['url']}).", data=info
         )
@@ -214,14 +276,51 @@ def browser_google_search(
 
     def _op(page: Any) -> dict[str, Any]:
         page.goto(search_url, wait_until="domcontentloaded")
+        # Dismiss Google EU/region consent banner if presented
+        for consent_sel in (
+            "#L2AGLb",
+            "button:has-text('Accept all')",
+            "button:has-text('I agree')",
+        ):
+            with contextlib.suppress(Exception):
+                btn = page.locator(consent_sel).first
+                if btn.is_visible(timeout=800):
+                    btn.click(timeout=1500)
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                    break
+
         results = page.eval_on_selector_all(
-            "a h3",
-            """els => els.slice(0, 8).map((h, i) => ({
-                index: i + 1,
-                title: (h.textContent || '').trim(),
-                href: h.closest('a') ? h.closest('a').href : ''
-            }))""",
+            "a h3, #search a:has(h3)",
+            """els => els.slice(0, 10).map((node, i) => {
+                const a = node.tagName === 'A' ? node : node.closest('a');
+                let href = a ? (a.href || '') : '';
+                if (href.includes('/url?q=')) {
+                    try { href = new URL(href).searchParams.get('q') || href; } catch {}
+                }
+                return {
+                    index: i + 1,
+                    title: (node.textContent || '').trim(),
+                    href: href
+                };
+            }).filter(r => r.href && r.title)""",
         )
+        # Fallback if Google returned CAPTCHA (/sorry/) or empty organic links
+        if not results or "/sorry/" in page.url.lower():
+            with contextlib.suppress(Exception):
+                from ddgs import DDGS
+
+                with DDGS() as ddgs:
+                    hits = list(ddgs.text(query.strip(), max_results=6))
+                results = [
+                    {
+                        "index": i + 1,
+                        "title": str(h.get("title", "")),
+                        "href": str(h.get("href", "")),
+                    }
+                    for i, h in enumerate(hits)
+                    if h.get("href")
+                ]
+
         clicked = None
         if click_result_index > 0 and results and click_result_index <= len(results):
             target_href = results[click_result_index - 1]["href"]
@@ -243,69 +342,236 @@ def browser_google_search(
         return ToolResult(ok=False, output="", error=f"خطا در جستجوی گوگل: {exc}")
 
 
+_WEB_SEMANTIC_MAP_JS = """(maxItems) => {
+    const isVisible = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) {
+            return false;
+        }
+        const r = el.getBoundingClientRect();
+        return r.width >= 2 && r.height >= 2;
+    };
+
+    const getLabel = (el) => {
+        const parts = [];
+        const aria = el.getAttribute('aria-label');
+        if (aria) parts.push(aria.trim());
+        const id = el.getAttribute('id');
+        if (id) {
+            const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
+            if (lbl && lbl.innerText) parts.push(lbl.innerText.trim());
+        }
+        const wrapLbl = el.closest('label');
+        if (wrapLbl && wrapLbl.innerText) parts.push(wrapLbl.innerText.trim());
+        const ph = el.getAttribute('placeholder');
+        if (ph) parts.push(ph.trim());
+        const ttl = el.getAttribute('title');
+        if (ttl) parts.push(ttl.trim());
+        const txt = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+        if (txt && txt.length <= 120) parts.push(txt);
+        const nm = el.getAttribute('name');
+        if (!parts.length && nm) parts.push(nm.trim());
+        return [...new Set(parts.filter(Boolean))].join(' | ').slice(0, 140);
+    };
+
+    // Detect visible modals / alerts / CAPTCHA hints
+    const alerts = [];
+    document.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"], [role="alert"]').forEach((d) => {
+        if (isVisible(d)) {
+            const t = (d.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 180);
+            if (t) alerts.push(t);
+        }
+    });
+    const hasCaptcha = Boolean(
+        document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], [class*="captcha"], #captcha')
+    );
+
+    // Readable text skeleton
+    const textLines = [];
+    const seenTxt = new Set();
+    document.querySelectorAll('h1,h2,h3,h4,p,li,th,td,[role="status"],[role="heading"]').forEach((el) => {
+        if (textLines.length >= 120 || !isVisible(el)) return;
+        const t = (el.innerText || '').trim().replace(/\\s+/g, ' ');
+        if (!t || seenTxt.has(t)) return;
+        seenTxt.add(t);
+        const tag = el.tagName;
+        if (tag === 'H1') textLines.push('# ' + t);
+        else if (tag === 'H2' || tag === 'H3') textLines.push('## ' + t);
+        else textLines.push(t);
+    });
+
+    // Clear old tags and tag every visible interactive control deterministically (@e1, @e2, ...)
+    document.querySelectorAll('[data-mv-eid]').forEach((el) => el.removeAttribute('data-mv-eid'));
+    const selector = 'a[href],button,input,textarea,select,summary,[role="button"],[role="link"],[role="tab"],[role="menuitem"],[role="combobox"],[role="checkbox"],[role="switch"],[role="radio"],[contenteditable="true"]';
+    const controls = [];
+    let eidCounter = 0;
+    for (const el of document.querySelectorAll(selector)) {
+        if (controls.length >= maxItems) break;
+        if (!isVisible(el)) continue;
+        const tag = el.tagName.toLowerCase();
+        const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+        if (typeAttr === 'hidden') continue;
+        eidCounter += 1;
+        const eid = `e${eidCounter}`;
+        el.setAttribute('data-mv-eid', eid);
+        const role = el.getAttribute('role') || (typeAttr ? `${tag}:${typeAttr}` : tag);
+        const label = getLabel(el);
+        const disabled = el.disabled || el.getAttribute('aria-disabled') === 'true';
+        const rect = el.getBoundingClientRect();
+        let stateInfo = '';
+        if (typeAttr === 'password') {
+            stateInfo = ' [PASSWORD - از کاربر بخواه وارد کند]';
+        } else if (tag === 'input' || tag === 'textarea' || el.isContentEditable) {
+            const val = (el.value !== undefined ? String(el.value) : (el.innerText || '')).trim();
+            if (typeAttr === 'checkbox' || typeAttr === 'radio') {
+                stateInfo = el.checked ? ' [checked]' : ' [unchecked]';
+            } else if (val) {
+                stateInfo = ` value="${val.slice(0, 60)}"`;
+            }
+        } else if (tag === 'select') {
+            const opts = Array.from(el.options || []).slice(0, 8).map(o => o.text.trim()).filter(Boolean);
+            stateInfo = ` options=[${opts.join(', ')}]`;
+        } else if (el.getAttribute('aria-selected') === 'true') {
+            stateInfo = ' [selected]';
+        }
+        const href = tag === 'a' && el.href ? ` href="${el.href.slice(0, 120)}"` : '';
+        controls.push({
+            handle: '@' + eid,
+            role,
+            label: label || '(بدون برچسب)',
+            disabled: Boolean(disabled),
+            x: Math.round(rect.left + rect.width / 2),
+            y: Math.round(rect.top + rect.height / 2),
+            line: `[@${eid}] [${role}] "${label || '(بدون برچسب)'}"${stateInfo}${disabled ? ' [disabled]' : ''}${href}`
+        });
+    }
+
+    const scrollMax = Math.max(1, (document.documentElement.scrollHeight || 1) - window.innerHeight);
+    const scrollPct = Math.min(100, Math.round((window.scrollY / scrollMax) * 100));
+    return {
+        title: document.title || '',
+        url: window.location.href,
+        scroll_pct: scrollPct,
+        has_captcha: hasCaptcha,
+        alerts,
+        text: textLines.join('\\n'),
+        controls,
+    };
+}"""
+
+
+def _resolve_browser_locator(page: Any, target: str, *, for_fill: bool = False) -> Any:
+    """Resolve @eN zero-vision handle, CSS selector, ARIA role/label, or visible text cleanly."""
+    cleaned = target.strip()
+    if re.fullmatch(r"@?e\d+", cleaned, re.I):
+        eid = cleaned.lstrip("@").lower()
+        return page.locator(f'[data-mv-eid="{eid}"]').first
+    if cleaned.startswith(("#", ".", "[", "//")) or (
+        for_fill and cleaned.startswith(("input", "textarea", "select"))
+    ):
+        return page.locator(cleaned).first
+    if for_fill:
+        return (
+            page.get_by_label(cleaned, exact=False)
+            .or_(page.get_by_placeholder(cleaned, exact=False))
+            .or_(page.get_by_role("textbox", name=cleaned, exact=False))
+        ).first
+    return (
+        page.get_by_role("button", name=cleaned, exact=False)
+        .or_(page.get_by_role("link", name=cleaned, exact=False))
+        .or_(page.get_by_text(cleaned, exact=False))
+    ).first
+
+
+def _run_semantic_web_map(page: Any, max_items: int = 80) -> dict[str, Any]:
+    return dict(page.evaluate(_WEB_SEMANTIC_MAP_JS, max(10, min(150, int(max_items)))))
+
+
 @tool(
     name="browser_read_page",
-    description_fa="خواندن متن و لینک‌های صفحه‌ی بازشده در مرورگر به قالب خوانا",
-    description_en="Read visible page text, headings, and links in Markdown-like format.",
+    description_fa="خواندن کامل متن صفحه‌ی وب به همراه نقشه‌ی المان‌های تعاملی (@e1, @e2...) برای تشخیص صفحات ناشناخته بدون نیاز به مدل تصویر",
+    description_en="Read visible page text plus zero-vision interactive element map (@e1, @e2...) on any unknown web page.",
     risk="read",
-    tags=("browser",),
+    tags=("browser", "zero-vision"),
     timeout_sec=30.0,
 )
-def browser_read_page(max_chars: int = 10_000, ctx: ToolContext | None = None) -> ToolResult:
-    """Extract readable Markdown text from the active browser page."""
+def browser_read_page(max_chars: int = 12_000, ctx: ToolContext | None = None) -> ToolResult:
+    """Extract readable Markdown text and interactive @eN handles from the active browser page."""
 
-    def _op(page: Any) -> dict[str, str]:
-        text = page.evaluate(
-            """() => {
-                const lines = [];
-                const title = document.title || '';
-                if (title) lines.push('# ' + title);
-                const walker = document.querySelectorAll('h1,h2,h3,p,li,a,button');
-                const seen = new Set();
-                for (const el of walker) {
-                    const t = (el.innerText || '').trim().replace(/\\s+/g, ' ');
-                    if (!t || seen.has(t)) continue;
-                    seen.add(t);
-                    const tag = el.tagName;
-                    if (tag === 'H1') lines.push('## ' + t);
-                    else if (tag === 'H2' || tag === 'H3') lines.push('### ' + t);
-                    else if (tag === 'A' && el.href) lines.push(`[${t}](${el.href})`);
-                    else if (tag === 'BUTTON') lines.push(`[Button: ${t}]`);
-                    else lines.push(t);
-                }
-                return lines.join('\\n');
-            }"""
-        )
-        return {"title": page.title(), "url": page.url, "text": str(text)}
+    def _op(page: Any) -> dict[str, Any]:
+        return _run_semantic_web_map(page, max_items=70)
 
     try:
         data = _BROWSER_MANAGER.run(_op, channel=_channel_from_ctx(ctx))
-        out = data["text"][:max_chars]
+        parts: list[str] = [f"# {data['title']} ({data['url']}) | اسکرول: {data['scroll_pct']}%"]
+        if data.get("has_captcha"):
+            parts.append("⚠ هشدار: کپچا روی صفحه دیده شد — از کاربر بخواهید حل کند.")
+        if data.get("alerts"):
+            parts.append(
+                "پنجره/اعلان باز روی صفحه:\n" + "\n".join(f"! {a}" for a in data["alerts"])
+            )
+        if data.get("text"):
+            parts.append("## متن صفحه:\n" + str(data["text"])[: max(1500, max_chars // 2)])
+        controls = data.get("controls") or []
+        if controls:
+            parts.append(
+                "## المان‌های تعاملی (با شناسه‌ی @eN در browser_click / browser_fill / browser_select_option استفاده کن):\n"
+                + "\n".join(str(c["line"]) for c in controls)
+            )
+        out = "\n\n".join(parts)[:max_chars]
         return ToolResult(ok=True, output=out or "صفحه متنی ندارد.", data=data)
     except Exception as exc:
         return ToolResult(ok=False, output="", error=f"خطا در خواندن صفحه: {exc}")
 
 
 @tool(
+    name="browser_map_screen",
+    description_fa="نقشه‌برداری دقیق المان‌های تعاملی (دکمه‌ها، فیلدها، تب‌ها، منوها و فرم‌ها) در هر صفحه‌ی وب ناشناخته با شناسه‌ی @e1, @e2 بدون نیاز به API بینایی",
+    description_en="Map all visible interactive controls (@e1, @e2...) and modals/CAPTCHAs on any unknown webpage without needing a Vision API.",
+    risk="read",
+    tags=("browser", "zero-vision"),
+    timeout_sec=30.0,
+)
+def browser_map_screen(max_items: int = 90, ctx: ToolContext | None = None) -> ToolResult:
+    """Inspect any unknown web UI structurally using live DOM + ARIA semantics."""
+
+    def _op(page: Any) -> dict[str, Any]:
+        return _run_semantic_web_map(page, max_items=max_items)
+
+    try:
+        data = _BROWSER_MANAGER.run(_op, channel=_channel_from_ctx(ctx))
+        controls = data.get("controls") or []
+        lines = [f"صفحه: {data['title']} | {data['url']} | اسکرول: {data['scroll_pct']}%"]
+        if data.get("has_captcha"):
+            lines.append("⚠ کپچا شناسایی شد: از کاربر کمک بخواهید.")
+        for alert in data.get("alerts") or []:
+            lines.append(f"[Modal/Alert] {alert}")
+        lines.extend(str(c["line"]) for c in controls)
+        return ToolResult(ok=True, output="\n".join(lines), data=data)
+    except Exception as exc:
+        return ToolResult(ok=False, output="", error=f"خطا در نقشه‌برداری صفحه: {exc}")
+
+
+@tool(
     name="browser_click",
-    description_fa="کلیک روی یک دکمه، لینک یا عنصر در صفحه‌ی مرورگر با متن یا انتخابگر CSS",
-    description_en="Click a link, button, or element in the open browser page by visible text or CSS selector.",
+    description_fa="کلیک روی یک دکمه، لینک یا المان در صفحه‌ی مرورگر با شناسه‌ی @eN، متن یا انتخابگر CSS",
+    description_en="Click a link, button, tab, or control in the browser using @eN handle, visible text, or CSS selector.",
     risk="write",
     tags=("browser",),
     timeout_sec=30.0,
 )
 def browser_click(text_or_selector: str, ctx: ToolContext | None = None) -> ToolResult:
-    """Click an element by CSS selector or visible text."""
+    """Click an element by @eN semantic handle, CSS selector, ARIA label, or visible text."""
     target = text_or_selector.strip()
 
     def _op(page: Any) -> dict[str, str]:
-        loc = (
-            page.locator(target)
-            if target.startswith(("#", ".", "[", "//"))
-            else page.get_by_text(target, exact=False)
-        )
-        loc.first.click(timeout=10_000)
-        page.wait_for_load_state("domcontentloaded", timeout=10_000)
+        loc = _resolve_browser_locator(page, target, for_fill=False)
+        with contextlib.suppress(Exception):
+            loc.scroll_into_view_if_needed(timeout=3_000)
+        loc.click(timeout=10_000)
+        with contextlib.suppress(Exception):
+            page.wait_for_load_state("domcontentloaded", timeout=6_000)
         return {"title": page.title(), "url": page.url}
 
     try:
@@ -319,8 +585,8 @@ def browser_click(text_or_selector: str, ctx: ToolContext | None = None) -> Tool
 
 @tool(
     name="browser_fill",
-    description_fa="پر کردن یک فیلد متنی در صفحه‌ی مرورگر (به‌جز فیلد رمز عبور)",
-    description_en="Fill a non-password input field in the open browser page.",
+    description_fa="پر کردن یک فیلد متنی در صفحه‌ی مرورگر با شناسه‌ی @eN، برچسب یا انتخابگر CSS (به‌جز فیلد رمز عبور)",
+    description_en="Fill a non-password input or textarea in the browser using @eN handle, label, placeholder, or CSS selector.",
     risk="write",
     tags=("browser",),
     timeout_sec=30.0,
@@ -331,17 +597,13 @@ def browser_fill(
     submit: bool = False,
     ctx: ToolContext | None = None,
 ) -> ToolResult:
-    """Fill a text input cleanly; refuses password fields for safety."""
+    """Fill a text input cleanly via @eN handle or label/selector; refuses password fields."""
     target = selector_or_label.strip()
 
     def _op(page: Any) -> str:
-        loc = (
-            page.locator(target)
-            if target.startswith(("#", ".", "[", "input", "textarea"))
-            else page.get_by_label(target, exact=False).or_(
-                page.get_by_placeholder(target, exact=False)
-            )
-        ).first
+        loc = _resolve_browser_locator(page, target, for_fill=True)
+        with contextlib.suppress(Exception):
+            loc.scroll_into_view_if_needed(timeout=3_000)
         input_type = (loc.get_attribute("type") or "").lower()
         if input_type == "password":
             raise PermissionError("رمز عبور را هرگز خودکار وارد نمی‌کنم؛ لطفاً خودتان تایپ کنید.")
@@ -355,6 +617,79 @@ def browser_fill(
         return ToolResult(ok=True, output=f"فیلد «{target}» پر شد ({url}).")
     except Exception as exc:
         return ToolResult(ok=False, output="", error=str(exc))
+
+
+@tool(
+    name="browser_select_option",
+    description_fa="انتخاب گزینه‌ای از منوی کشویی (<select>) در صفحه‌ی مرورگر با شناسه‌ی @eN یا نام فیلد",
+    description_en="Select an option by visible label or value inside a <select> dropdown in the browser.",
+    risk="write",
+    tags=("browser",),
+    timeout_sec=25.0,
+)
+def browser_select_option(
+    selector_or_handle: str,
+    option_label_or_value: str,
+    ctx: ToolContext | None = None,
+) -> ToolResult:
+    """Select a dropdown option by visible text or value cleanly."""
+    target = selector_or_handle.strip()
+    choice = option_label_or_value.strip()
+
+    def _op(page: Any) -> str:
+        loc = _resolve_browser_locator(page, target, for_fill=True)
+        try:
+            loc.select_option(label=choice, timeout=8_000)
+        except Exception:
+            loc.select_option(value=choice, timeout=8_000)
+        return page.url
+
+    try:
+        url = _BROWSER_MANAGER.run(_op, channel=_channel_from_ctx(ctx))
+        return ToolResult(ok=True, output=f"گزینه‌ی «{choice}» انتخاب شد ({url}).")
+    except Exception as exc:
+        return ToolResult(ok=False, output="", error=f"انتخاب گزینه ناموفق بود: {exc}")
+
+
+@tool(
+    name="browser_scroll_page",
+    description_fa="اسکرول صفحه‌ی مرورگر به بالا یا پایین برای دیدن بخش‌های بعدی صفحات ناشناخته",
+    description_en="Scroll the active browser page down, up, top, or bottom and return new scroll percentage.",
+    risk="read",
+    tags=("browser",),
+)
+def browser_scroll_page(
+    direction: str = "down",
+    amount: int = 650,
+    ctx: ToolContext | None = None,
+) -> ToolResult:
+    """Scroll the current webpage vertically so new dynamic content/controls become visible."""
+    d = direction.strip().lower()
+    px = max(100, min(5000, int(amount)))
+
+    def _op(page: Any) -> dict[str, int]:
+        if d == "top":
+            page.evaluate("window.scrollTo(0, 0)")
+        elif d == "bottom":
+            page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+        elif d == "up":
+            page.evaluate(f"window.scrollBy(0, -{px})")
+        else:
+            page.evaluate(f"window.scrollBy(0, {px})")
+        pct = page.evaluate(
+            "() => Math.min(100, Math.round((window.scrollY / Math.max(1, document.documentElement.scrollHeight - window.innerHeight)) * 100))"
+        )
+        return {"scroll_pct": int(pct)}
+
+    try:
+        info = _BROWSER_MANAGER.run(_op, channel=_channel_from_ctx(ctx))
+        return ToolResult(
+            ok=True,
+            output=f"اسکرول صفحه انجام شد (موقعیت فعلی: {info['scroll_pct']}%).",
+            data=info,
+        )
+    except Exception as exc:
+        return ToolResult(ok=False, output="", error=f"اسکرول صفحه ناموفق بود: {exc}")
 
 
 @tool(
@@ -411,6 +746,8 @@ def browser_download_last(
             dest = active_paths.downloads_dir / dl.suggested_filename
             dl.save_as(str(dest))
             _BROWSER_MANAGER._last_download_path = str(dest)
+        elif not _BROWSER_MANAGER._last_download_path:
+            page.wait_for_timeout(1500)
         return _BROWSER_MANAGER._last_download_path
 
     try:

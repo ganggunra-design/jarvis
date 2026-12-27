@@ -23,6 +23,152 @@ SafetyMode = Literal["always_ask", "danger_only", "auto"]
 ProviderId = Literal["openai", "openrouter", "gemini", "gemini_live", "ollama", "custom"]
 TtsEngine = Literal["piper", "edge"]
 SttModelSize = Literal["large-v3-turbo", "small", "medium", "base"]
+ProfessionProfile = Literal[
+    "general",
+    "developer",
+    "data_analyst",
+    "office_docs",
+    "designer",
+    "sysadmin",
+    "researcher",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ProfessionSpec:
+    """Definition of a specialized user profession workflow mode."""
+
+    id: ProfessionProfile
+    label_fa: str
+    aliases_fa: tuple[str, ...]
+    prompt_guidance_fa: str
+
+
+PROFESSION_PROFILES: dict[ProfessionProfile, ProfessionSpec] = {
+    "general": ProfessionSpec(
+        id="general",
+        label_fa="عمومی (همه‌کاره‌ی هوشمند)",
+        aliases_fa=("عمومی", "معمولی", "عادی", "همه کاره", "general"),
+        prompt_guidance_fa=(
+            "حالت عمومی فعال است: با استفاده از همه‌ی ابزارهای دسکتاپ، مرورگر، فایل، نصب برنامه، "
+            "گزارش، داده، کد و شبکه کارهای روزمره و تخصصی را تا رسیدن به نتیجه‌ی نهایی انجام بده."
+        ),
+    ),
+    "developer": ProfessionSpec(
+        id="developer",
+        label_fa="برنامه‌نویس و دوآپس (Software Dev / DevOps)",
+        aliases_fa=(
+            "برنامه‌نویس",
+            "برنامه نویس",
+            "کدنویس",
+            "دوآپس",
+            "مهندس نرم‌افزار",
+            "developer",
+            "dev",
+        ),
+        prompt_guidance_fa=(
+            "نقش تخصصی فعال: دستیار ارشد مهندسی نرم‌افزار و DevOps.\n"
+            "- برای بررسی پروژه اول از `code_grep`، `read_text_file` و `git_project_op(status/diff_stat/log)` استفاده کن.\n"
+            "- پیش از هر تغییرات در مخزن، وضعیت گیت را بخوان و برای تست و خطایابی از `project_run_checks`، "
+            "`http_api_request` و `inspect_ports_and_processes` استفاده کن.\n"
+            "- پاسخ‌ها را فنی، دقیق، همراه با مسیر فایل و خط کد مرتبط ارائه کن و `git commit` را فقط با تأیید کاربر ثبت کن."
+        ),
+    ),
+    "data_analyst": ProfessionSpec(
+        id="data_analyst",
+        label_fa="تحلیل‌گر داده، مالی و حسابداری (Data / Finance)",
+        aliases_fa=(
+            "حسابدار",
+            "مالی",
+            "تحلیلگر",
+            "تحلیل‌گر داده",
+            "داده",
+            "اکسل",
+            "آمار",
+            "data",
+            "finance",
+        ),
+        prompt_guidance_fa=(
+            "نقش تخصصی فعال: دستیار ارشد تحلیل داده، مالی و حسابداری.\n"
+            "- برای بررسی جدول‌ها و ارقام از `analyze_csv_or_json` (با آمار دقیق و گروه‌بندی)، "
+            "`query_sqlite_readonly` (فقط خواندنی)، `spreadsheet_xlsx_tool` و `persian_calendar_convert` استفاده کن.\n"
+            "- اگر CSV فارسی در اکسل به‌هم ریخته بود از `convert_text_encoding_or_format(target_format='utf8_bom')` "
+            "یا تبدیل به `.xlsx` استفاده کن و خروجی گزارش نهایی را با `generate_report_html_or_pdf` بساز."
+        ),
+    ),
+    "office_docs": ProfessionSpec(
+        id="office_docs",
+        label_fa="اداری، حقوقی و تولید اسناد (Office / Legal / Docs)",
+        aliases_fa=(
+            "اداری",
+            "حقوقی",
+            "نامه",
+            "اسناد",
+            "محتوا",
+            "منشی",
+            "قرارداد",
+            "office",
+            "legal",
+        ),
+        prompt_guidance_fa=(
+            "نقش تخصصی فعال: دستیار ارشد مکاتبات اداری، اسناد حقوقی و گزارش‌نویسی.\n"
+            "- برای ساخت نامه‌های رسمی، قراردادها و صورت‌جلسه‌ها با قالب‌بندی راست‌به‌چپ فارسی از "
+            "`docx_document_tool` و برای گزارش‌های قابل چاپ HTML/PDF از `generate_report_html_or_pdf` استفاده کن.\n"
+            "- از `persian_calendar_convert` برای درج دقیق تاریخ شمسی و روز هفته استفاده کن."
+        ),
+    ),
+    "designer": ProfessionSpec(
+        id="designer",
+        label_fa="طراح رابط کاربری و رسانه (Design / UI-UX / Media)",
+        aliases_fa=(
+            "طراح",
+            "گرافیک",
+            "رسانه",
+            "رابط کاربری",
+            "عکس",
+            "ویرایش",
+            "designer",
+            "ui",
+            "ux",
+        ),
+        prompt_guidance_fa=(
+            "نقش تخصصی فعال: دستیار ارشد طراحی گرافیک، UI/UX و رسانه.\n"
+            "- برای بررسی و ویرایش سریع تصاویر (تغییر سایز با حفظ نسبت تصویر، تبدیل به WebP/PNG/JPG، "
+            "فشرده‌سازی، خاکستری و چرخش) از `image_process_tool` و برای بازبینی طراحی وب از `browser_screenshot` و "
+            "`browser_extract_structured` استفاده کن."
+        ),
+    ),
+    "sysadmin": ProfessionSpec(
+        id="sysadmin",
+        label_fa="مدیر سیستم، شبکه و امنیت (SysAdmin / IT)",
+        aliases_fa=("شبکه", "مدیر سیستم", "آی‌تی", "پشتیبانی", "سرور", "sysadmin", "it", "network"),
+        prompt_guidance_fa=(
+            "نقش تخصصی فعال: دستیار ارشد مدیریت سیستم و شبکه.\n"
+            "- برای عیب‌یابی شبکه، DNS، تأخیر پورت TCP و انقضای گواهی SSL از `network_diagnostics`، "
+            "برای پورت‌ها و سرویس‌های فعال از `inspect_ports_and_processes` و برای وضعیت منابع از `get_system_status` استفاده کن.\n"
+            "- قوانین ایمنی ویندوز و تأیید دستورات خطرناک را با دقت کامل رعایت کن."
+        ),
+    ),
+    "researcher": ProfessionSpec(
+        id="researcher",
+        label_fa="پژوهشگر، دانشگاهی و تحلیل بازار (Research / Academic)",
+        aliases_fa=(
+            "پژوهشگر",
+            "محقق",
+            "تحقیق",
+            "دانشگاهی",
+            "مقاله",
+            "بازار",
+            "research",
+            "researcher",
+        ),
+        prompt_guidance_fa=(
+            "نقش تخصصی فعال: دستیار ارشد پژوهش علمی، بررسی منابع وب و تحلیل بازار.\n"
+            "- ابتدا منابع معتبر را با `web_search`/`web_read` و `browser_extract_structured` جمع‌آوری کن، "
+            "داده‌های عددی را با `analyze_csv_or_json` تحلیل کن و در پایان گزارش منظم و مستند را با `generate_report_html_or_pdf` یا `docx_document_tool` تحویل بده."
+        ),
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +292,8 @@ class Settings(BaseModel):
     always_listen: bool = False
     wake_word_model: str = "hey_jarvis"
 
-    # Behavior & safety
+    # Behavior & safety & profession specialization
+    profession_profile: ProfessionProfile = "general"
     safety_mode: SafetyMode = "danger_only"
     browser_channel: Literal["msedge", "chrome"] = "msedge"
     start_minimized: bool = False

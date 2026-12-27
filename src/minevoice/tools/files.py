@@ -21,6 +21,38 @@ _WINDOWS_SYSTEM_DIRS = frozenset(
 )
 _POSIX_ROOT_SYSTEM_DIRS = frozenset({"etc", "usr", "bin", "sbin", "boot"})
 
+_FOLDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "desktop": ("Desktop", "OneDrive/Desktop"),
+    "دسکتاپ": ("Desktop", "OneDrive/Desktop"),
+    "میز کار": ("Desktop", "OneDrive/Desktop"),
+    "downloads": ("Downloads",),
+    "دانلودها": ("Downloads",),
+    "دانلود": ("Downloads",),
+    "documents": ("Documents", "OneDrive/Documents"),
+    "اسناد": ("Documents", "OneDrive/Documents"),
+    "pictures": ("Pictures", "OneDrive/Pictures"),
+    "عکس‌ها": ("Pictures", "OneDrive/Pictures"),
+    "تصاویر": ("Pictures", "OneDrive/Pictures"),
+    "videos": ("Videos",),
+    "ویدیوها": ("Videos",),
+    "music": ("Music",),
+    "موسیقی": ("Music",),
+}
+
+
+def resolve_user_path(raw_path: str) -> Path:
+    """Resolve user path strings including Persian folder aliases and Windows OneDrive folders."""
+    cleaned = raw_path.strip()
+    lowered = cleaned.lower().lstrip("~/\\")
+    if lowered in _FOLDER_ALIASES:
+        home = Path.home()
+        for rel in _FOLDER_ALIASES[lowered]:
+            cand = home / rel
+            if cand.exists():
+                return cand.resolve()
+        return (home / _FOLDER_ALIASES[lowered][0]).resolve()
+    return Path(cleaned).expanduser().resolve()
+
 
 def is_protected_system_path(path: Path) -> bool:
     """Return True if path points into protected OS system directories."""
@@ -53,7 +85,7 @@ def classify_file_operation(path: Path, op: FileOp) -> tuple[bool, bool, str]:
 )
 def list_directory(path: str = "~", max_items: int = 100) -> ToolResult:
     """List directory entries up to max_items."""
-    target = Path(path).expanduser().resolve()
+    target = resolve_user_path(path)
     if not target.exists() or not target.is_dir():
         return ToolResult(ok=False, output="", error=f"پوشه پیدا نشد: {target}")
     entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))[:max_items]
@@ -74,7 +106,7 @@ def list_directory(path: str = "~", max_items: int = 100) -> ToolResult:
 )
 def search_files(pattern: str, root: str = "~", max_results: int = 50) -> ToolResult:
     """Search files recursively matching a pattern."""
-    base = Path(root).expanduser().resolve()
+    base = resolve_user_path(root)
     if not base.exists():
         return ToolResult(ok=False, output="", error=f"مسیر پیدا نشد: {base}")
     matches: list[str] = []
@@ -98,7 +130,7 @@ def search_files(pattern: str, root: str = "~", max_results: int = 50) -> ToolRe
 )
 def read_text_file(path: str, max_chars: int = 12_000) -> ToolResult:
     """Read text from a file up to max_chars characters."""
-    target = Path(path).expanduser().resolve()
+    target = resolve_user_path(path)
     if not target.exists() or not target.is_file():
         return ToolResult(ok=False, output="", error=f"فایل پیدا نشد: {target}")
     if target.stat().st_size > 2 * 1024 * 1024:
@@ -235,6 +267,59 @@ def compress_to_zip(src: str, zip_path: str) -> ToolResult:
 
 
 @tool(
+    name="create_directory",
+    description_fa="ساخت پوشه‌ی جدید در مسیر دلخواه (از جمله دسکتاپ یا اسناد)",
+    description_en="Create a new directory cleanly if it does not already exist.",
+    risk="write",
+    tags=("files",),
+)
+def create_directory(path: str) -> ToolResult:
+    """Create a directory safely inside non-system locations."""
+    target = resolve_user_path(path)
+    allowed, _, reason = classify_file_operation(target, "write")
+    if not allowed:
+        return ToolResult(ok=False, output="", error=reason)
+    target.mkdir(parents=True, exist_ok=True)
+    return ToolResult(ok=True, output=f"پوشه آماده شد: {target}", data={"path": str(target)})
+
+
+@tool(
+    name="extract_archive",
+    description_fa="استخراج و خارج کردن فایل فشرده‌ی ZIP از حالت فشرده",
+    description_en="Safely extract a ZIP archive into a target folder with path-traversal protection.",
+    risk="write",
+    tags=("files",),
+)
+def extract_archive(zip_path: str, dest_dir: str = "") -> ToolResult:
+    """Extract a ZIP archive safely after validating every archive member path."""
+    src_p = resolve_user_path(zip_path)
+    if not src_p.exists() or not src_p.is_file():
+        return ToolResult(ok=False, output="", error=f"فایل فشرده پیدا نشد: {src_p}")
+    out_dir = resolve_user_path(dest_dir) if dest_dir.strip() else src_p.with_suffix("")
+    if is_protected_system_path(out_dir):
+        return ToolResult(ok=False, output="", error="استخراج در پوشه‌های سیستمی مجاز نیست.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extracted = 0
+    with zipfile.ZipFile(src_p, "r") as zf:
+        for member in zf.infolist():
+            member_dest = (out_dir / member.filename).resolve()
+            if not member_dest.is_relative_to(out_dir.resolve()):
+                return ToolResult(
+                    ok=False,
+                    output="",
+                    error=f"فایل فشرده مسیر ناامن دارد: {member.filename}",
+                )
+        for member in zf.infolist():
+            zf.extract(member, out_dir)
+            extracted += 1
+    return ToolResult(
+        ok=True,
+        output=f"{extracted} مورد از «{src_p.name}» در {out_dir} استخراج شد.",
+        data={"dest_dir": str(out_dir), "count": extracted},
+    )
+
+
+@tool(
     name="open_path",
     description_fa="باز کردن فایل یا پوشه با برنامه‌ی پیش‌فرض ویندوز",
     description_en="Open a file or folder with the default OS handler.",
@@ -243,7 +328,7 @@ def compress_to_zip(src: str, zip_path: str) -> ToolResult:
 )
 def open_path(path: str) -> ToolResult:
     """Open a file or folder in Explorer or default application."""
-    target = Path(path).expanduser().resolve()
+    target = resolve_user_path(path)
     if not target.exists():
         return ToolResult(ok=False, output="", error=f"مسیر پیدا نشد: {target}")
     if sys.platform == "win32":

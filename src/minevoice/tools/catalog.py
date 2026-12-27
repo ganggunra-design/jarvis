@@ -11,9 +11,12 @@ from minevoice.tools.browser import (
     browser_download_last,
     browser_fill,
     browser_google_search,
+    browser_map_screen,
     browser_open,
     browser_read_page,
     browser_screenshot,
+    browser_scroll_page,
+    browser_select_option,
 )
 from minevoice.tools.computer import (
     dictate,
@@ -34,10 +37,32 @@ from minevoice.tools.computer import (
     wait_for_window,
     wait_ms,
 )
+from minevoice.tools.data_tools import (
+    analyze_csv_or_json,
+    excel_summary_pivot,
+    persian_calendar_convert,
+    query_sqlite_readonly,
+    spreadsheet_xlsx_tool,
+)
+from minevoice.tools.developer import (
+    code_grep,
+    git_project_op,
+    http_api_request,
+    inspect_ports_and_processes,
+    project_run_checks,
+)
+from minevoice.tools.documents import (
+    convert_text_encoding_or_format,
+    docx_document_tool,
+    generate_report_html_or_pdf,
+    text_document_edit,
+)
 from minevoice.tools.files import (
     compress_to_zip,
     copy_file,
+    create_directory,
     delete_to_trash,
+    extract_archive,
     list_directory,
     move_file,
     open_path,
@@ -56,7 +81,18 @@ from minevoice.tools.installers import (
     winget_uninstall,
     winget_upgrade,
 )
-from minevoice.tools.media import change_volume, media_control, mute_volume, set_volume
+from minevoice.tools.media import (
+    change_volume,
+    get_volume,
+    media_control,
+    mute_volume,
+    set_volume,
+)
+from minevoice.tools.media_pro import (
+    browser_extract_structured,
+    image_process_tool,
+    network_diagnostics,
+)
 from minevoice.tools.memory import (
     continue_previous_conversation,
     forget_fact,
@@ -68,11 +104,16 @@ from minevoice.tools.reminders import cancel_reminder, list_reminders, set_remin
 from minevoice.tools.screen import describe_screen
 from minevoice.tools.shell import run_powershell
 from minevoice.tools.system import (
+    browser_tab_control,
     clipboard_read,
     clipboard_write,
+    close_active_tab,
+    get_desktop_context,
     get_system_status,
     power_action,
     set_brightness,
+    set_profession_profile,
+    set_windows_theme,
     show_windows_notification,
     window_manage,
 )
@@ -81,6 +122,7 @@ from minevoice.tools.ui_automation import (
     uia_focus_window,
     uia_inspect_window,
     uia_list_windows,
+    uia_map_screen,
     uia_send_keys,
     uia_type_text,
 )
@@ -102,31 +144,58 @@ def build_default_registry() -> ToolRegistry:
             search_files,
             read_text_file,
             write_text_file,
+            create_directory,
             copy_file,
             move_file,
             delete_to_trash,
             compress_to_zip,
+            extract_archive,
             open_path,
             # UIA
             uia_list_windows,
             uia_inspect_window,
+            uia_map_screen,
             uia_focus_window,
             uia_click_element,
             uia_type_text,
             uia_send_keys,
-            # Media & System
+            # Media & System & Live Context
+            get_volume,
             set_volume,
             change_volume,
             mute_volume,
             media_control,
             set_brightness,
+            set_windows_theme,
+            set_profession_profile,
             clipboard_read,
             clipboard_write,
+            get_desktop_context,
             get_system_status,
             show_windows_notification,
             window_manage,
+            browser_tab_control,
+            close_active_tab,
             power_action,
             describe_screen,
+            # Specialized Profession Tools (Dev, Data/Finance, Office/Docs, Design/SysAdmin)
+            git_project_op,
+            code_grep,
+            project_run_checks,
+            http_api_request,
+            inspect_ports_and_processes,
+            analyze_csv_or_json,
+            query_sqlite_readonly,
+            spreadsheet_xlsx_tool,
+            excel_summary_pivot,
+            persian_calendar_convert,
+            docx_document_tool,
+            text_document_edit,
+            generate_report_html_or_pdf,
+            convert_text_encoding_or_format,
+            image_process_tool,
+            network_diagnostics,
+            browser_extract_structured,
             # Computer Use
             screen_capture,
             list_displays,
@@ -160,8 +229,11 @@ def build_default_registry() -> ToolRegistry:
             browser_open,
             browser_google_search,
             browser_read_page,
+            browser_map_screen,
             browser_click,
             browser_fill,
+            browser_select_option,
+            browser_scroll_page,
             browser_screenshot,
             browser_download_last,
             browser_close,

@@ -98,6 +98,10 @@ def test_describe_screen_reports_clear_error_without_vision_model() -> None:
         settings=Settings(provider="ollama", model_name="qwen2.5:7b"),
         llm=_NoVisionLLM(),
     )
-    res = describe_screen("چی روی صفحه است؟", ctx=ctx)
-    assert not res.ok
-    assert "بینایی" in (res.error or "")
+    res_auto = describe_screen("چی روی صفحه است؟", ctx=ctx)
+    assert res_auto.ok is True
+    assert res_auto.data["mode"] == "zero_vision_structure"
+
+    res_vision = describe_screen("چی روی صفحه است؟", mode="vision", ctx=ctx)
+    assert not res_vision.ok
+    assert "بینایی" in (res_vision.error or "")

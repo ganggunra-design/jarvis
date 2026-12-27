@@ -222,13 +222,19 @@ class MineVoiceDB:
         """Summarize older messages in a long conversation into one compact summary row."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, role, content FROM messages WHERE session_id = ? ORDER BY id ASC",
+                "SELECT id, role, content, tool_calls_json FROM messages WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
             if len(rows) <= max_messages or len(rows) <= keep_recent:
                 return False
 
-            to_summarize = rows[:-keep_recent]
+            split_idx = len(rows) - keep_recent
+            while split_idx > 0 and str(rows[split_idx]["role"]) == "tool":
+                split_idx -= 1
+            if split_idx <= 0:
+                return False
+
+            to_summarize = rows[:split_idx]
             ids_to_delete = [int(r["id"]) for r in to_summarize]
             transcript = "\n".join(
                 f"{r['role']}: {str(r['content'])[:240]}" for r in to_summarize if r["content"]

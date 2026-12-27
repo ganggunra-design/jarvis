@@ -78,6 +78,30 @@ def change_volume(delta_percent: int = -10) -> ToolResult:
 
 
 @tool(
+    name="get_volume",
+    description_fa="دریافت درصد فعلی صدای سیستم و وضعیت قطع صدا",
+    description_en="Get current Windows master audio volume percentage and mute state.",
+    risk="read",
+    tags=("media", "audio"),
+)
+def get_volume() -> ToolResult:
+    """Return current master volume percentage and mute state."""
+    endpoint = _get_pycaw_endpoint()
+    if endpoint is not None:
+        level = int(round(endpoint.GetMasterVolumeLevelScalar() * 100))  # type: ignore[attr-defined]
+        muted = bool(endpoint.GetMute())  # type: ignore[attr-defined]
+        state_txt = "قطع (میوت)" if muted else "وصل"
+        return ToolResult(
+            ok=True,
+            output=f"صدای سیستم {level} درصد است ({state_txt}).",
+            data={"percent": level, "muted": muted},
+        )
+    if sys.platform != "win32":
+        return ToolResult(ok=False, output="", error="خواندن صدا فقط در ویندوز پشتیبانی می‌شود.")
+    return ToolResult(ok=False, output="", error="رابط کنترل صدای pycaw در دسترس نیست.")
+
+
+@tool(
     name="mute_volume",
     description_fa="قطع یا وصل کردن صدای سیستم",
     description_en="Mute or unmute Windows master audio.",
@@ -109,10 +133,15 @@ def media_control(action: str) -> ToolResult:
         "play_pause": "media_play_pause",
         "play": "media_play_pause",
         "pause": "media_play_pause",
+        "پخش": "media_play_pause",
+        "مکث": "media_play_pause",
         "next": "media_next",
+        "بعدی": "media_next",
         "previous": "media_prev",
         "prev": "media_prev",
+        "قبلی": "media_prev",
         "stop": "media_stop",
+        "توقف": "media_stop",
     }
     vk_name = mapping.get(action.strip().lower())
     if vk_name is None:

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import io
 import logging
+import os
 import sys
 import threading
 import time
@@ -37,7 +38,13 @@ from minevoice.desktop.winapi import (
     virtual_to_absolute_sendinput,
 )
 from minevoice.tools.registry import ToolContext, ToolResult, tool
-from minevoice.tools.system import get_clipboard_text, set_clipboard_text
+from minevoice.tools.system import (
+    _describe_hwnd,
+    _focus_hwnd,
+    get_clipboard_text,
+    get_target_external_hwnd,
+    set_clipboard_text,
+)
 
 logger = logging.getLogger("minevoice.tools.computer")
 
@@ -165,6 +172,26 @@ def capture_screen_png_base64(
         }
 
 
+def _restore_external_focus_if_minevoice() -> None:
+    """If MineVoice owns OS foreground focus, focus the last active external app first."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    hwnd = int(user32.GetForegroundWindow() or 0)
+    if hwnd:
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if int(pid.value) != os.getpid():
+            return
+    target = get_target_external_hwnd()
+    if target:
+        _focus_hwnd(target)
+        time.sleep(0.08)
+
+
 def _get_active_window_rect() -> dict[str, int] | None:
     if sys.platform != "win32":
         return None
@@ -172,7 +199,7 @@ def _get_active_window_rect() -> dict[str, int] | None:
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-    hwnd = user32.GetForegroundWindow()
+    hwnd = get_target_external_hwnd() or int(user32.GetForegroundWindow() or 0)
     if not hwnd:
         return None
     rect = wintypes.RECT()
@@ -232,6 +259,22 @@ def _send_mouse_event(vx: int, vy: int, flags: int, mouse_data: int = 0) -> None
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 
+def _split_text_for_paste(text: str, max_chunk: int = 3500) -> list[str]:
+    if len(text) <= max_chunk:
+        return [text]
+    chunks: list[str] = []
+    start = 0
+    while start < len(text):
+        end = min(len(text), start + max_chunk)
+        if end < len(text):
+            nl = text.rfind("\n", start, end)
+            if nl > start + 200:
+                end = nl + 1
+        chunks.append(text[start:end])
+        start = end
+    return chunks
+
+
 def type_unicode_with_clipboard_restore(
     text: str,
     *,
@@ -240,7 +283,7 @@ def type_unicode_with_clipboard_restore(
     paste_fn: Callable[[], None] | None = None,
     unicode_fallback_fn: Callable[[str], None] = send_unicode_text,
 ) -> str:
-    """Type Unicode/Persian text by preserving clipboard, pasting Ctrl+V, and restoring clipboard."""
+    """Type short or long Unicode/Persian text by preserving clipboard, chunk-pasting Ctrl+V, and restoring clipboard."""
     if not text:
         return "empty"
     previous_cb = ""
@@ -249,18 +292,23 @@ def type_unicode_with_clipboard_restore(
     except Exception:
         previous_cb = ""
 
-    if set_cb(text):
+    chunks = _split_text_for_paste(text)
+    if set_cb(chunks[0]):
         try:
-            if paste_fn is not None:
-                paste_fn()
-            elif sys.platform == "win32":
-                _send_combo_vks(parse_key_sequence("ctrl+v"))
-                time.sleep(0.06)
+            for idx, chunk in enumerate(chunks):
+                if idx > 0 and not set_cb(chunk):
+                    unicode_fallback_fn(chunk)
+                    continue
+                if paste_fn is not None:
+                    paste_fn()
+                elif sys.platform == "win32":
+                    _send_combo_vks(parse_key_sequence("ctrl+v"))
+                    time.sleep(0.14 + min(0.45, len(chunk) / 4000.0))
             return "clipboard"
         finally:
-            if previous_cb != text:
+            if previous_cb != chunks[-1]:
                 with contextlib.suppress(Exception):
-                    time.sleep(0.04)
+                    time.sleep(0.08)
                     set_cb(previous_cb)
 
     unicode_fallback_fn(text)
@@ -287,20 +335,41 @@ def _send_combo_vks(vk_codes: list[int]) -> None:
 
 @tool(
     name="screen_capture",
-    description_fa="گرفتن تصویر صفحه یا یک نمایشگر مشخص همراه با ابعاد و اطلاعات DPI",
-    description_en="Capture a screenshot of a monitor or active window with dimensions and DPI scale.",
+    description_fa="گرفتن تصویر صفحه یا پنجره و در صورت درخواست ذخیره به‌عنوان فایل PNG",
+    description_en="Capture a screenshot of a monitor or active window and optionally save to a PNG file.",
     risk="read",
     tags=("computer", "screen"),
 )
-def screen_capture(display: int | None = None, active_window_only: bool = False) -> ToolResult:
-    """Capture screen and return base64 PNG metadata."""
+def screen_capture(
+    display: int | None = None,
+    active_window_only: bool = False,
+    save_path: str = "",
+) -> ToolResult:
+    """Capture screen, optionally save PNG to disk, and return metadata."""
     try:
         cap = capture_screen_png_base64(display=display, active_window_only=active_window_only)
-        return ToolResult(
-            ok=True,
-            output=f"اسکرین‌شات گرفته شد ({cap['width']}x{cap['height']}).",
-            data=cap,
-        )
+        saved_str = ""
+        if save_path.strip():
+            from datetime import datetime
+            from pathlib import Path
+
+            from minevoice.tools.files import resolve_user_path
+
+            target = resolve_user_path(save_path)
+            if target.suffix.lower() != ".png":
+                if target.is_dir() or not target.suffix:
+                    target.mkdir(parents=True, exist_ok=True)
+                    target = target / f"screenshot-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png"
+                else:
+                    target = Path(f"{target}.png")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(base64.b64decode(cap["image_base64"]))
+            saved_str = str(target)
+            cap["saved_path"] = saved_str
+        msg = f"اسکرین‌شات گرفته شد ({cap['width']}x{cap['height']})."
+        if saved_str:
+            msg = f"اسکرین‌شات گرفته شد و در {saved_str} ذخیره شد."
+        return ToolResult(ok=True, output=msg, data=cap)
     except Exception as exc:
         return ToolResult(ok=False, output="", error=f"خطا در اسکرین‌شات: {exc}")
 
@@ -335,20 +404,22 @@ def list_displays() -> ToolResult:
     tags=("computer",),
 )
 def get_active_window() -> ToolResult:
-    """Return active window title and geometry."""
+    """Return active external window title, process, and geometry."""
     if sys.platform != "win32":
         return ToolResult(ok=False, output="", error="فقط در ویندوز پشتیبانی می‌شود.")
     import ctypes
 
     user32 = ctypes.windll.user32
-    hwnd = user32.GetForegroundWindow()
+    hwnd = get_target_external_hwnd() or int(user32.GetForegroundWindow() or 0)
     if not hwnd:
         return ToolResult(ok=False, output="", error="پنجره‌ی فعالی نیست.")
-    length = user32.GetWindowTextLengthW(hwnd)
-    buf = ctypes.create_unicode_buffer(length + 1)
-    user32.GetWindowTextW(hwnd, buf, length + 1)
+    info = _describe_hwnd(hwnd)
     rect = _get_active_window_rect() or {}
-    return ToolResult(ok=True, output=buf.value, data={"title": buf.value, "rect": rect})
+    return ToolResult(
+        ok=True,
+        output=info["title"],
+        data={"title": info["title"], "process": info["process"], "rect": rect},
+    )
 
 
 @tool(
@@ -490,6 +561,7 @@ def press_keys(combo: str) -> ToolResult:
         return ToolResult(ok=False, output="", error="توقف اضطراری فعال است.")
     try:
         vks = parse_key_sequence(combo)
+        _restore_external_focus_if_minevoice()
         _send_combo_vks(vks)
         return ToolResult(ok=True, output=f"کلید {combo} فشرده شد.")
     except Exception as exc:
@@ -555,20 +627,39 @@ def type_text(text: str) -> ToolResult:
         return ToolResult(
             ok=False, output="", error="تایپ روی دسکتاپ فقط در ویندوز پشتیبانی می‌شود."
         )
+    _restore_external_focus_if_minevoice()
     method = type_unicode_with_clipboard_restore(text)
     return ToolResult(ok=True, output=f"متن تایپ شد ({method}).")
 
 
 @tool(
     name="dictate",
-    description_fa="دیکته و نوشتن متن طولانی یا ایمیل و پیام در پنجره‌ی فعال",
-    description_en="Dictate long Persian or English prose directly into the active window.",
+    description_fa="دیکته و نوشتن متن طولانی یا ایمیل و پیام در پنجره‌ی فعال (با امکان پاک کردن قبلی یا زدن Enter)",
+    description_en="Dictate short or long Persian/English prose into the active window, optionally replacing selection or pressing Enter.",
     risk="write",
-    tags=("computer",),
+    tags=("computer", "writing"),
 )
-def dictate(text: str) -> ToolResult:
-    """Dictate text into the focused window without touching the keyboard."""
-    return type_text(text)
+def dictate(text: str, clear_first: bool = False, press_enter: bool = False) -> ToolResult:
+    """Dictate long text seamlessly into any active window without touching the keyboard."""
+    if is_emergency_stopped():
+        return ToolResult(ok=False, output="", error="توقف اضطراری فعال است.")
+    if sys.platform != "win32":
+        return ToolResult(
+            ok=False, output="", error="تایپ روی دسکتاپ فقط در ویندوز پشتیبانی می‌شود."
+        )
+    _restore_external_focus_if_minevoice()
+    if clear_first:
+        _send_combo_vks(parse_key_sequence("ctrl+a"))
+        time.sleep(0.05)
+    method = type_unicode_with_clipboard_restore(text)
+    if press_enter:
+        time.sleep(0.05)
+        _send_combo_vks(parse_key_sequence("enter"))
+    return ToolResult(
+        ok=True,
+        output=f"متن ({len(text)} کاراکتر) با موفقیت نوشته شد ({method}).",
+        data={"chars": len(text), "method": method},
+    )
 
 
 @tool(

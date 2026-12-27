@@ -31,8 +31,10 @@ from minevoice.audio.capture import list_input_devices, measure_microphone_level
 from minevoice.audio.stt import download_stt_model
 from minevoice.audio.tts import fetch_piper_voice
 from minevoice.config import (
+    PROFESSION_PROFILES,
     PROVIDERS,
     KeyringStore,
+    ProfessionProfile,
     ProviderId,
     Settings,
     save_settings,
@@ -473,6 +475,10 @@ class SettingsDialog(QDialog):
         self.dictate_hotkey_edit = QLineEdit(tab)
         self.always_listen_chk = QCheckBox("حالت همیشه‌گوش (Wake Word)", tab)
 
+        self.profession_combo = QComboBox(tab)
+        for prof_id, spec in PROFESSION_PROFILES.items():
+            self.profession_combo.addItem(spec.label_fa, prof_id)
+
         self.safety_combo = QComboBox(tab)
         self.safety_combo.addItem("فقط کارهای خطرناک (پیشنهادی)", "danger_only")
         self.safety_combo.addItem("همیشه بپرس", "always_ask")
@@ -481,6 +487,7 @@ class SettingsDialog(QDialog):
         self.autostart_chk = QCheckBox("اجرای خودکار هنگام ورود به ویندوز", tab)
         self.minimized_chk = QCheckBox("شروع مخفی در سینی سیستم", tab)
 
+        form.addRow("تخصص / حرفه‌ی کاری:", self.profession_combo)
         form.addRow("میان‌بر صحبت:", self.ptt_hotkey_edit)
         form.addRow("میان‌بر دیکته:", self.dictate_hotkey_edit)
         form.addRow("", self.always_listen_chk)
@@ -547,6 +554,9 @@ class SettingsDialog(QDialog):
             self.piper_voice_combo.setCurrentIndex(pv_idx)
         self.tts_speed_spin.setValue(self.settings.tts_speed)
 
+        prof_idx = self.profession_combo.findData(self.settings.profession_profile)
+        if prof_idx >= 0:
+            self.profession_combo.setCurrentIndex(prof_idx)
         self.ptt_hotkey_edit.setText(self.settings.ptt_hotkey)
         self.dictate_hotkey_edit.setText(self.settings.dictate_hotkey)
         self.always_listen_chk.setChecked(self.settings.always_listen)
@@ -682,6 +692,8 @@ class SettingsDialog(QDialog):
         self.settings.piper_voice = self.piper_voice_combo.currentData()
         self.settings.tts_speed = float(self.tts_speed_spin.value())
 
+        prof_data: ProfessionProfile = self.profession_combo.currentData() or "general"
+        self.settings.profession_profile = prof_data
         self.settings.ptt_hotkey = self.ptt_hotkey_edit.text().strip() or "Ctrl+Space"
         self.settings.dictate_hotkey = self.dictate_hotkey_edit.text().strip() or "Ctrl+Alt+Space"
         self.settings.always_listen = self.always_listen_chk.isChecked()

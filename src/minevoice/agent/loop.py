@@ -21,6 +21,7 @@ from minevoice.safety import (
 )
 from minevoice.store.db import MineVoiceDB
 from minevoice.tools.registry import ToolContext, ToolRegistry, ToolResult
+from minevoice.tools.system import collect_live_desktop_snapshot
 
 logger = logging.getLogger("minevoice.agent.loop")
 
@@ -37,7 +38,7 @@ class AgentLoop:
         db: MineVoiceDB,
         event_bus: EventBus | None = None,
         confirmation: ConfirmationCoordinator | None = None,
-        max_turns: int = 12,
+        max_turns: int = 24,
         session_id: str | None = None,
     ) -> None:
         self.llm = llm
@@ -61,19 +62,61 @@ class AgentLoop:
 
     def _build_messages(self, user_text: str) -> list[dict[str, Any]]:
         relevant_facts = self.db.search_facts(user_text, limit=5)
-        system_prompt = build_system_prompt(relevant_facts)
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        desktop_ctx = collect_live_desktop_snapshot()
+        system_prompt = build_system_prompt(
+            relevant_facts,
+            desktop_context=desktop_ctx,
+            profession_profile=self.settings.profession_profile,
+        )
 
         history = self.db.get_messages(self.session_id, limit=30)
+        summary_notes: list[str] = []
+        raw_turns: list[dict[str, Any]] = []
         for msg in history:
+            if msg.role == "system":
+                if msg.content.strip():
+                    summary_notes.append(msg.content.strip())
+                continue
             item: dict[str, Any] = {"role": msg.role, "content": msg.content}
             if msg.tool_calls_json:
                 with contextlib.suppress(Exception):
-                    item["tool_calls"] = json.loads(msg.tool_calls_json)
+                    parsed_tc = json.loads(msg.tool_calls_json)
+                    if isinstance(parsed_tc, list) and parsed_tc:
+                        item["tool_calls"] = parsed_tc
             if msg.tool_call_id:
                 item["tool_call_id"] = msg.tool_call_id
-            messages.append(item)
+            raw_turns.append(item)
 
+        # Repair truncated tool_calls <-> tool pairs so OpenAI/Gemini REST never raises 400
+        cleaned_turns: list[dict[str, Any]] = []
+        idx = 0
+        while idx < len(raw_turns):
+            cur = raw_turns[idx]
+            if cur["role"] == "tool":
+                idx += 1
+                continue
+            tcs = cur.get("tool_calls")
+            if cur["role"] == "assistant" and isinstance(tcs, list) and tcs:
+                expected_ids = {str(tc.get("id", "")) for tc in tcs if isinstance(tc, dict)}
+                responses: list[dict[str, Any]] = []
+                look = idx + 1
+                while look < len(raw_turns) and raw_turns[look]["role"] == "tool":
+                    responses.append(raw_turns[look])
+                    look += 1
+                got_ids = {str(r.get("tool_call_id", "")) for r in responses}
+                if expected_ids and expected_ids.issubset(got_ids):
+                    cleaned_turns.append(cur)
+                    cleaned_turns.extend(responses)
+                idx = look
+                continue
+            cleaned_turns.append(cur)
+            idx += 1
+
+        if summary_notes:
+            system_prompt = f"{system_prompt}\n\n" + "\n".join(summary_notes[-2:])
+
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        messages.extend(cleaned_turns)
         messages.append({"role": "user", "content": user_text})
         return messages
 

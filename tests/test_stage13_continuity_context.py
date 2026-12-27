@@ -279,7 +279,8 @@ def test_desktop_context_prompt_injection_and_tab_control_tools(monkeypatch: Any
     assert "close_active_tab" in prompt
     assert format_desktop_snapshot(None) == ""
 
-    # Managed browser close_active_tab path (works cleanly cross-platform)
+    # Managed browser close_active_tab path (works cleanly even when a non-browser
+    # window like WindowsTerminal.exe is focused on Windows CI)
     fake_mgr = SimpleNamespace(
         peek_active_page_info=lambda: {"title": "VS Code", "url": "https://code.visualstudio.com"},
         close_active_tab=lambda: {
@@ -289,6 +290,14 @@ def test_desktop_context_prompt_injection_and_tab_control_tools(monkeypatch: Any
         },
     )
     monkeypatch.setattr("minevoice.tools.browser.get_browser_manager", lambda: fake_mgr)
+    monkeypatch.setattr(
+        "minevoice.tools.system._describe_hwnd",
+        lambda _hwnd: {
+            "hwnd": 123,
+            "title": "C:\\ProgramData\\GitHub\\HostedComputeAgent",
+            "process": "WindowsTerminal.exe",
+        },
+    )
     tab_res = close_active_tab()
     assert tab_res.ok is True
     assert "VS Code" in tab_res.output

@@ -103,7 +103,7 @@ def get_displays_geometry() -> list[DisplayGeometry]:
     """Return DisplayGeometry for each connected monitor using mss."""
     import mss
 
-    with mss.mss() as sct:
+    with mss.MSS() as sct:
         displays: list[DisplayGeometry] = []
         # sct.monitors[0] is the combined virtual screen; 1..N are individual displays
         for idx, mon in enumerate(sct.monitors[1:], start=1):
@@ -123,7 +123,7 @@ def get_displays_geometry() -> list[DisplayGeometry]:
 def _virtual_bounds() -> tuple[int, int, int, int]:
     import mss
 
-    with mss.mss() as sct:
+    with mss.MSS() as sct:
         virt = sct.monitors[0]
         return int(virt["left"]), int(virt["top"]), int(virt["width"]), int(virt["height"])
 
@@ -136,7 +136,7 @@ def capture_screen_png_base64(
     """Capture a display or active window via mss and encode as base64 PNG."""
     import mss
 
-    with mss.mss() as sct:
+    with mss.MSS() as sct:
         monitors = sct.monitors
         if active_window_only and sys.platform == "win32":
             rect = _get_active_window_rect()

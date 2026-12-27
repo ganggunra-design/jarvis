@@ -273,31 +273,32 @@ def browser_tab_control(action: str = "close") -> ToolResult:
     if act not in combo_map:
         return ToolResult(ok=False, output="", error=f"عملکرد تب ناشناخته: {action}")
 
-    # First handle Playwright managed browser natively if it is open and has tabs when closing
+    # First handle Playwright managed browser natively if it is open and either
+    # the active external window is not a separate browser or its title matches the managed page.
     if act == "close":
         with contextlib.suppress(Exception):
             from minevoice.tools.browser import get_browser_manager
 
             mgr = get_browser_manager()
             mb_info = mgr.peek_active_page_info()
-            ext = _describe_hwnd(get_target_external_hwnd() or 0)
-            closed_info = (
-                mgr.close_active_tab()
-                if (
-                    mb_info
-                    and (
-                        not ext.get("title")
-                        or mb_info.get("title", "").lower() in ext.get("title", "").lower()
-                    )
+            if mb_info:
+                ext = _describe_hwnd(get_target_external_hwnd() or 0)
+                ext_proc = str(ext.get("process", "")).lower()
+                ext_title = str(ext.get("title", "")).lower()
+                mb_title = str(mb_info.get("title", "")).lower()
+                should_close_managed = (
+                    ext_proc not in _BROWSER_PROCESSES
+                    or not ext_title
+                    or (bool(mb_title) and mb_title in ext_title)
                 )
-                else None
-            )
-            if closed_info:
-                return ToolResult(
-                    ok=True,
-                    output=f"تب فعال ({closed_info.get('closed', '')}) در مرورگر بسته شد.",
-                    data=closed_info,
-                )
+                if should_close_managed:
+                    closed_info = mgr.close_active_tab()
+                    if closed_info:
+                        return ToolResult(
+                            ok=True,
+                            output=f"تب فعال ({closed_info.get('closed', '')}) در مرورگر بسته شد.",
+                            data=closed_info,
+                        )
 
     if sys.platform != "win32":
         return ToolResult(ok=False, output="", error="کنترل تب دسکتاپ فقط روی ویندوز انجام می‌شود.")

@@ -1,4 +1,4 @@
-"""RTL Persian chat bubble list and live partial STT caption display."""
+"""Modern minimal RTL chat bubble list and sleek scrollbar styling."""
 
 from __future__ import annotations
 
@@ -23,33 +23,41 @@ class ChatBubble(QFrame):
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
 
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(6, 3, 6, 3)
+        outer.setContentsMargins(4, 2, 4, 2)
 
         self.label = QLabel(text, self)
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        self.label.setMaximumWidth(320)
+        self.label.setMaximumWidth(285)
 
         if role == "user":
-            bg = "#0284c7"
-            fg = "#f8fafc"
+            style = (
+                "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+                "stop:0 #0284c7, stop:1 #2563eb); "
+                "color: #f8fafc; border-radius: 14px; border-bottom-right-radius: 4px; "
+                "padding: 8px 12px; font-size: 12.5px;"
+            )
             outer.addWidget(self.label, alignment=Qt.AlignmentFlag.AlignRight)
             outer.addStretch(1)
         elif role == "tool":
-            bg = "#1e293b"
-            fg = "#94a3b8"
+            style = (
+                "background-color: rgba(30, 41, 59, 170); color: #94a3b8; "
+                "border: 1px solid rgba(148, 163, 184, 35); "
+                "border-radius: 10px; padding: 5px 10px; font-size: 11.5px;"
+            )
             outer.addWidget(self.label, alignment=Qt.AlignmentFlag.AlignCenter)
         else:
-            bg = "#1e293b"
-            fg = "#e2e8f0"
+            style = (
+                "background-color: rgba(30, 41, 59, 220); color: #e2e8f0; "
+                "border: 1px solid rgba(148, 163, 184, 45); "
+                "border-radius: 14px; border-bottom-left-radius: 4px; "
+                "padding: 8px 12px; font-size: 12.5px;"
+            )
             outer.addStretch(1)
             outer.addWidget(self.label, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self.label.setStyleSheet(
-            f"background-color: {bg}; color: {fg}; border-radius: 12px; "
-            "padding: 8px 12px; font-size: 13px;"
-        )
+        self.label.setStyleSheet(style)
 
     def set_text(self, text: str) -> None:
         """Update bubble text during streaming assistant output."""
@@ -57,7 +65,7 @@ class ChatBubble(QFrame):
 
 
 class ChatTranscriptView(QScrollArea):
-    """Scrollable RTL transcript view with streaming assistant bubble and live partial STT."""
+    """Scrollable RTL transcript view with streaming assistant bubble and slim scrollbar."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -65,11 +73,17 @@ class ChatTranscriptView(QScrollArea):
         self.setWidgetResizable(True)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.setStyleSheet("background: transparent;")
+        self.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { background: transparent; width: 5px; margin: 2px; }"
+            "QScrollBar::handle:vertical { background: rgba(148, 163, 184, 90); border-radius: 2px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+        )
 
         self._container = QWidget(self)
+        self._container.setStyleSheet("background: transparent;")
         self._layout = QVBoxLayout(self._container)
-        self._layout.setContentsMargins(6, 6, 6, 6)
+        self._layout.setContentsMargins(4, 4, 4, 4)
         self._layout.setSpacing(6)
         self._layout.addStretch(1)
         self.setWidget(self._container)
@@ -84,7 +98,6 @@ class ChatTranscriptView(QScrollArea):
         self._stream_buffer = ""
         bubble = ChatBubble(role=role, text=text, parent=self._container)
         self._bubbles.append(bubble)
-        # Insert before trailing stretch
         self._layout.insertWidget(self._layout.count() - 1, bubble)
         self._scroll_to_bottom()
         return bubble

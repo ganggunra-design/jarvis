@@ -1,4 +1,4 @@
-"""Frameless always-on-top RTL main window, voice pipeline wiring, and tray controller."""
+"""Minimal floating circular VoiceOrb dock with expandable glass drawer and unified settings hub."""
 
 from __future__ import annotations
 
@@ -8,13 +8,14 @@ import threading
 import time
 
 from PySide6.QtCore import QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent
+from PySide6.QtGui import QAction, QColor, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QSystemTrayIcon,
     QVBoxLayout,
@@ -39,16 +40,30 @@ from minevoice.tools.ask_user import get_ask_coordinator
 from minevoice.tools.catalog import build_default_registry
 from minevoice.tools.computer import trigger_emergency_stop, type_text
 from minevoice.tools.reminders import ReminderManager, set_reminder_manager
-from minevoice.ui.activity import ActivityWindow
 from minevoice.ui.bubbles import ChatTranscriptView
 from minevoice.ui.confirm_dialog import ConfirmActionDialog
 from minevoice.ui.orb import VoiceOrb
 from minevoice.ui.settings_dialog import SettingsDialog
 from minevoice.ui.tray import MineVoiceTray
-from minevoice.ui.wizard import FirstRunWizard
 from minevoice.updater import ReleaseInfo, check_latest_release, download_and_install_update
 
 logger = logging.getLogger("minevoice.ui.main_window")
+
+_CIRCLE_BTN_STYLE = """
+QPushButton {
+    background-color: rgba(15, 23, 42, 210);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 70);
+    border-radius: 14px;
+    font-size: 12px;
+    padding: 0px;
+}
+QPushButton:hover {
+    background-color: rgba(30, 41, 59, 240);
+    border-color: rgba(56, 189, 248, 180);
+    color: #ffffff;
+}
+"""
 
 
 class _EventBridge(QObject):
@@ -58,7 +73,12 @@ class _EventBridge(QObject):
 
 
 class MineVoiceMainWindow(QWidget):
-    """Frameless, always-on-top dark RTL floating assistant window."""
+    """Floating minimal circular orb dock with optional expandable glass chat drawer."""
+
+    COMPACT_WIDTH = 196
+    COMPACT_HEIGHT = 184
+    EXPANDED_WIDTH = 396
+    EXPANDED_HEIGHT = 568
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -70,48 +90,54 @@ class MineVoiceMainWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.resize(430, 620)
 
         self._drag_origin: QPoint | None = None
+        self._expanded = False
+        self._hovered = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
 
+        # Expandable glassmorphic chat & text-input drawer (hidden on startup -> Orb-only view!)
         self.card = QFrame(self)
         self.card.setObjectName("MainCard")
         self.card.setStyleSheet(
-            "#MainCard { background-color: rgba(15, 23, 42, 242); "
-            "border: 1px solid rgba(148, 163, 184, 55); border-radius: 18px; color: #f8fafc; }"
+            "#MainCard { background-color: rgba(11, 17, 32, 238); "
+            "border: 1px solid rgba(56, 189, 248, 65); border-radius: 20px; color: #f8fafc; }"
         )
-        outer.addWidget(self.card)
+        card_layout = QVBoxLayout(self.card)
+        card_layout.setContentsMargins(14, 12, 14, 12)
+        card_layout.setSpacing(8)
 
-        layout = QVBoxLayout(self.card)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(8)
-
-        # Header row
+        # Slim header inside expanded drawer
         header = QHBoxLayout()
         self.title_label = QLabel("ماین‌ویس", self.card)
-        self.title_label.setStyleSheet("font-size: 15px; font-weight: bold; color: #f8fafc;")
+        self.title_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
         self.status_label = QLabel(STRINGS["state_idle"], self.card)
-        self.status_label.setStyleSheet("font-size: 12px; color: #94a3b8;")
+        self.status_label.setStyleSheet("font-size: 11.5px; color: #38bdf8;")
 
         self.activity_btn = QPushButton("گزارش", self.card)
         self.settings_btn = QPushButton("تنظیمات", self.card)
+        self.collapse_btn = QPushButton("کوچک", self.card)
         self.hide_btn = QPushButton("—", self.card)
-        for btn in (self.activity_btn, self.settings_btn, self.hide_btn):
+        for btn in (self.activity_btn, self.settings_btn, self.collapse_btn, self.hide_btn):
             btn.setStyleSheet(
-                "QPushButton { background: #1e293b; color: #e2e8f0; border-radius: 8px; padding: 4px 10px; }"
-                "QPushButton:hover { background: #334155; }"
+                "QPushButton { background: rgba(30, 41, 59, 200); color: #e2e8f0; "
+                "border: 1px solid rgba(148, 163, 184, 45); border-radius: 8px; "
+                "padding: 4px 9px; font-size: 11.5px; }"
+                "QPushButton:hover { background: #334155; color: #ffffff; }"
             )
+        self.collapse_btn.clicked.connect(lambda: self.set_expanded(False))
 
         header.addWidget(self.title_label)
         header.addWidget(self.status_label)
         header.addStretch(1)
         header.addWidget(self.activity_btn)
         header.addWidget(self.settings_btn)
+        header.addWidget(self.collapse_btn)
         header.addWidget(self.hide_btn)
-        layout.addLayout(header)
+        card_layout.addLayout(header)
 
         # Update banner (hidden unless a GitHub Release update is available)
         self.update_btn = QPushButton("", self.card)
@@ -119,45 +145,134 @@ class MineVoiceMainWindow(QWidget):
         self.update_btn.setStyleSheet(
             "background: #0284c7; color: #ffffff; border-radius: 8px; padding: 6px 10px;"
         )
-        layout.addWidget(self.update_btn)
+        card_layout.addWidget(self.update_btn)
 
-        # Orb + partial transcript caption
-        orb_row = QHBoxLayout()
-        self.orb = VoiceOrb(self.card)
-        self.partial_label = QLabel("", self.card)
-        self.partial_label.setWordWrap(True)
-        self.partial_label.setStyleSheet("color: #cbd5e1; font-size: 12px;")
-        orb_row.addWidget(self.orb)
-        orb_row.addWidget(self.partial_label, stretch=1)
-        layout.addLayout(orb_row)
-
-        # Chat transcript
         self.transcript = ChatTranscriptView(self.card)
-        layout.addWidget(self.transcript, stretch=1)
+        card_layout.addWidget(self.transcript, stretch=1)
 
-        # Input + Talk/Stop controls
         controls = QHBoxLayout()
         self.text_input = QLineEdit(self.card)
         self.text_input.setPlaceholderText(STRINGS["input_placeholder"])
         self.text_input.setStyleSheet(
-            "background: #1e293b; color: #f8fafc; border: 1px solid #334155; "
-            "border-radius: 10px; padding: 8px 10px;"
+            "background: rgba(30, 41, 59, 220); color: #f8fafc; "
+            "border: 1px solid rgba(148, 163, 184, 60); border-radius: 11px; padding: 7px 11px;"
         )
         self.talk_btn = QPushButton("صحبت", self.card)
         self.stop_btn = QPushButton("توقف", self.card)
         self.talk_btn.setStyleSheet(
-            "background: #0ea5e9; color: #ffffff; border-radius: 10px; padding: 8px 14px; font-weight: bold;"
+            "background: #0ea5e9; color: #ffffff; border-radius: 10px; "
+            "padding: 7px 13px; font-weight: bold;"
         )
         self.stop_btn.setStyleSheet(
-            "background: #dc2626; color: #ffffff; border-radius: 10px; padding: 8px 12px;"
+            "background: #dc2626; color: #ffffff; border-radius: 10px; padding: 7px 11px;"
         )
         controls.addWidget(self.text_input, stretch=1)
         controls.addWidget(self.talk_btn)
         controls.addWidget(self.stop_btn)
-        layout.addLayout(controls)
+        card_layout.addLayout(controls)
+
+        self.card.setVisible(False)
+        outer.addWidget(self.card, stretch=1)
+
+        # Pure floating Orb dock (always visible; sole element when collapsed)
+        self.orb_dock = QWidget(self)
+        self.orb_dock.setStyleSheet("background: transparent;")
+        dock_layout = QVBoxLayout(self.orb_dock)
+        dock_layout.setContentsMargins(0, 0, 0, 0)
+        dock_layout.setSpacing(2)
+
+        self.partial_label = QLabel("", self.orb_dock)
+        self.partial_label.setWordWrap(True)
+        self.partial_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.partial_label.setStyleSheet(
+            "background-color: rgba(11, 17, 32, 215); color: #e2e8f0; "
+            "border: 1px solid rgba(56, 189, 248, 70); border-radius: 10px; "
+            "padding: 3px 9px; font-size: 11px;"
+        )
+        self.partial_label.setVisible(False)
+        dock_layout.addWidget(self.partial_label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        orb_center = QHBoxLayout()
+        orb_center.setContentsMargins(0, 0, 0, 0)
+        orb_center.addStretch(1)
+        self.orb = VoiceOrb(self.orb_dock, size=128)
+        orb_center.addWidget(self.orb)
+        orb_center.addStretch(1)
+        dock_layout.addLayout(orb_center)
+
+        # Minimal circular micro-controls (fade/appear smoothly on hover or active state)
+        self.mini_bar = QWidget(self.orb_dock)
+        mini_row = QHBoxLayout(self.mini_bar)
+        mini_row.setContentsMargins(0, 0, 0, 0)
+        mini_row.setSpacing(8)
+        mini_row.addStretch(1)
+
+        self.expand_btn = QPushButton("گفتگو", self.mini_bar)
+        self.expand_btn.setToolTip("باز کردن پنل گفتگو و تایپ")
+        self.expand_btn.setFixedSize(46, 26)
+        self.expand_btn.setStyleSheet(_CIRCLE_BTN_STYLE)
+        self.expand_btn.clicked.connect(self.toggle_expanded)
+
+        self.orb_settings_btn = QPushButton("تنظیمات", self.mini_bar)
+        self.orb_settings_btn.setToolTip("باز کردن مرکز تنظیمات یکپارچه")
+        self.orb_settings_btn.setFixedSize(54, 26)
+        self.orb_settings_btn.setStyleSheet(_CIRCLE_BTN_STYLE)
+
+        self.orb_stop_btn = QPushButton("توقف", self.mini_bar)
+        self.orb_stop_btn.setToolTip("توقف فوری (Esc)")
+        self.orb_stop_btn.setFixedSize(44, 26)
+        self.orb_stop_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(220, 38, 38, 220); color: #ffffff; "
+            "border: none; border-radius: 13px; font-size: 11px; }"
+            "QPushButton:hover { background-color: #ef4444; }"
+        )
+        self.orb_stop_btn.setVisible(False)
+
+        mini_row.addWidget(self.expand_btn)
+        mini_row.addWidget(self.orb_settings_btn)
+        mini_row.addWidget(self.orb_stop_btn)
+        mini_row.addStretch(1)
+        self.mini_bar.setVisible(False)
+        dock_layout.addWidget(self.mini_bar)
+
+        outer.addWidget(self.orb_dock)
+        self.resize(self.COMPACT_WIDTH, self.COMPACT_HEIGHT)
+
+    @property
+    def is_expanded(self) -> bool:
+        """Return True when the glass chat drawer is open alongside the orb."""
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Smoothly switch between Orb-only minimal mode and expanded chat drawer."""
+        expanded = bool(expanded)
+        if self._expanded == expanded:
+            return
+        old_bottom = self.y() + self.height()
+        old_left = self.x()
+        self._expanded = expanded
+        self.card.setVisible(expanded)
+        self.expand_btn.setText("بستن" if expanded else "گفتگو")
+
+        target_w = self.EXPANDED_WIDTH if expanded else self.COMPACT_WIDTH
+        target_h = self.EXPANDED_HEIGHT if expanded else self.COMPACT_HEIGHT
+        self.resize(target_w, target_h)
+        new_y = max(12, old_bottom - target_h)
+        self.move(old_left, new_y)
+        self._sync_mini_bar()
+
+    def toggle_expanded(self) -> None:
+        """Toggle between Orb-only mode and expanded glass drawer."""
+        self.set_expanded(not self._expanded)
+
+    def set_partial_caption(self, text: str) -> None:
+        """Show slim floating live caption only while non-empty text is active."""
+        cleaned = text.strip()
+        self.partial_label.setText(cleaned)
+        self.partial_label.setVisible(bool(cleaned))
 
     def set_state(self, state: str) -> None:
-        """Update orb state and Persian status text."""
+        """Update orb state, Persian status label, and floating stop micro-control."""
         self.orb.set_state(state)
         state_map = {
             "idle": STRINGS["state_idle"],
@@ -166,6 +281,22 @@ class MineVoiceMainWindow(QWidget):
             "speaking": STRINGS["state_speaking"],
         }
         self.status_label.setText(state_map.get(state, STRINGS["state_idle"]))
+        self.orb_stop_btn.setVisible(state != "idle")
+        self._sync_mini_bar()
+
+    def _sync_mini_bar(self) -> None:
+        active = self.orb.state != "idle"
+        self.mini_bar.setVisible((self._hovered or active) and not self._expanded)
+
+    def enterEvent(self, event: object) -> None:
+        self._hovered = True
+        self._sync_mini_bar()
+        super().enterEvent(event)  # type: ignore[arg-type]
+
+    def leaveEvent(self, event: object) -> None:
+        self._hovered = False
+        self._sync_mini_bar()
+        super().leaveEvent(event)  # type: ignore[arg-type]
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -183,7 +314,7 @@ class MineVoiceMainWindow(QWidget):
 
 
 class MineVoiceController:
-    """Coordinates Qt UI, global hotkeys, voice STT/TTS, AgentLoop, reminders, and updater."""
+    """Coordinates Qt UI, global hotkeys, voice STT/TTS/Gemini Live, AgentLoop, and updater."""
 
     def __init__(
         self,
@@ -245,7 +376,7 @@ class MineVoiceController:
         set_reminder_manager(self.reminder_mgr)
 
         self.window = MineVoiceMainWindow()
-        self.activity_window: ActivityWindow | None = None
+        self._active_settings_dialog: SettingsDialog | None = None
         self._active_confirm_dialog: ConfirmActionDialog | None = None
         self._dictate_next = False
         self._latest_release: ReleaseInfo | None = None
@@ -257,19 +388,25 @@ class MineVoiceController:
         get_confirmation_coordinator().set_handler(self._confirm_via_dialog)
         get_ask_coordinator().set_handler(self._ask_via_ui)
 
-        # Wire window buttons
+        # Wire floating Orb dock & drawer controls cleanly to the single unified hub
+        self.window.orb.clicked.connect(self.toggle_listening)
+        self.window.orb.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.window.orb.customContextMenuRequested.connect(self._show_orb_context_menu)
+        self.window.orb_settings_btn.clicked.connect(lambda: self.open_settings("model"))
+        self.window.orb_stop_btn.clicked.connect(self.stop_active_work)
+
         self.window.text_input.returnPressed.connect(self._on_submit_text)
         self.window.talk_btn.clicked.connect(self.toggle_listening)
         self.window.stop_btn.clicked.connect(self.stop_active_work)
         self.window.hide_btn.clicked.connect(self.window.hide)
-        self.window.settings_btn.clicked.connect(self.open_settings)
+        self.window.settings_btn.clicked.connect(lambda: self.open_settings("model"))
         self.window.activity_btn.clicked.connect(self.open_activity)
         self.window.update_btn.clicked.connect(self._install_pending_update)
 
         self.tray = MineVoiceTray(
             icon_path=paths.icon_file,
             on_chat=self.show_main_window,
-            on_settings=self.open_settings,
+            on_settings=lambda: self.open_settings("model"),
             on_activity=self.open_activity,
             on_stop=self.stop_active_work,
             on_exit=self.shutdown,
@@ -302,18 +439,45 @@ class MineVoiceController:
         self._manual_stop_requested = False
         self._wake_detector: WakeWordDetector | None = None
 
-        if not settings.first_run_completed and not start_minimized:
-            self.open_wizard()
-
         if not start_minimized:
             self.position_on_active_screen()
             self.window.show()
 
+        if not settings.first_run_completed and not start_minimized:
+            QTimer.singleShot(200, lambda: self.open_settings("model", first_run_mode=True))
+
         if settings.check_updates_on_startup:
             threading.Thread(target=self._check_updates_bg, daemon=True).start()
 
+    def _show_orb_context_menu(self, pos: QPoint) -> None:
+        menu = QMenu(self.window)
+        menu.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        menu.setStyleSheet(
+            "QMenu { background-color: #0f172a; color: #f8fafc; "
+            "border: 1px solid #334155; border-radius: 10px; padding: 6px; }"
+            "QMenu::item { padding: 7px 16px; border-radius: 6px; }"
+            "QMenu::item:selected { background-color: #0284c7; }"
+        )
+        talk_act = QAction("شروع / توقف صحبت", menu)
+        talk_act.triggered.connect(self.toggle_listening)
+        drawer_act = QAction(
+            "بستن پنل گفتگو" if self.window.is_expanded else "باز کردن پنل گفتگو و تایپ",
+            menu,
+        )
+        drawer_act.triggered.connect(self.window.toggle_expanded)
+        settings_act = QAction("تنظیمات و گزارش فعالیت", menu)
+        settings_act.triggered.connect(lambda: self.open_settings("model"))
+        hide_act = QAction("مخفی در سینی سیستم", menu)
+        hide_act.triggered.connect(self.window.hide)
+        exit_act = QAction("خروج", menu)
+        exit_act.triggered.connect(self.shutdown)
+
+        for act in (talk_act, drawer_act, settings_act, hide_act, exit_act):
+            menu.addAction(act)
+        menu.exec(self.window.orb.mapToGlobal(pos))
+
     def position_on_active_screen(self) -> None:
-        """Position the floating window cleanly on the bottom-left of the active display."""
+        """Position the minimal floating orb neatly near the bottom-left screen edge."""
         screen = self.app.screenAt(self.window.pos()) or self.app.primaryScreen()
         if screen is not None:
             geo = screen.availableGeometry()
@@ -322,15 +486,16 @@ class MineVoiceController:
             self.window.move(max(geo.left(), x), max(geo.top(), y))
 
     def show_main_window(self) -> None:
-        """Show and focus the main floating window on the active display."""
+        """Show and focus the floating orb on the active display."""
         self.position_on_active_screen()
         self.window.show()
         self.window.raise_()
         self.window.activateWindow()
 
     def focus_text_input(self) -> None:
-        """Show main window and focus text entry (Ctrl+Shift+Space)."""
+        """Expand the glass drawer and focus text entry (Ctrl+Shift+Space)."""
         self.show_main_window()
+        self.window.set_expanded(True)
         self.window.text_input.setFocus()
 
     def start_dictation(self) -> None:
@@ -339,7 +504,7 @@ class MineVoiceController:
         self.toggle_listening()
 
     def _reload_runtime_from_settings(self) -> None:
-        """Apply updated settings immediately to STT, TTS, VAD, and LLM backends."""
+        """Apply updated settings immediately to STT, TTS, VAD, Gemini Live, and REST LLM."""
         self.stt.model_size = self.settings.stt_model_size
         self.stt.compute_type = self.settings.stt_compute_type
         self.stt.idle_unload_seconds = self.settings.stt_idle_unload_seconds
@@ -361,38 +526,37 @@ class MineVoiceController:
         self.gemini_live.stop_all()
         self.gemini_live.settings = self.settings
 
-    def open_settings(self) -> None:
-        """Open the tabbed RTL settings dialog."""
+    def open_settings(self, section: str = "model", *, first_run_mode: bool = False) -> None:
+        """Open the single unified minimal control hub (switching section if already open)."""
+        if self._active_settings_dialog is not None and self._active_settings_dialog.isVisible():
+            self._active_settings_dialog.open_section(section)
+            self._active_settings_dialog.raise_()
+            self._active_settings_dialog.activateWindow()
+            return
+
         dlg = SettingsDialog(
             settings=self.settings,
             keyring_store=self.keyring_store,
             paths=self.paths,
             db=self.db,
+            initial_section=section,
+            first_run_mode=first_run_mode,
             parent=self.window,
         )
-        if dlg.exec() == SettingsDialog.DialogCode.Accepted:
-            self._reload_runtime_from_settings()
+        self._active_settings_dialog = dlg
+        try:
+            if dlg.exec() == SettingsDialog.DialogCode.Accepted:
+                self._reload_runtime_from_settings()
+        finally:
+            self._active_settings_dialog = None
 
     def open_activity(self) -> None:
-        """Show the tool activity and audit log window."""
-        if self.activity_window is None:
-            self.activity_window = ActivityWindow(db=self.db, parent=self.window)
-        else:
-            self.activity_window.reload_audit()
-        self.activity_window.show()
-        self.activity_window.raise_()
+        """Open the unified control hub directly on the embedded Activity & Audit Log section."""
+        self.open_settings(section="activity")
 
     def open_wizard(self) -> None:
-        """Open the voice-guided first-run setup wizard."""
-        wiz = FirstRunWizard(
-            settings=self.settings,
-            keyring_store=self.keyring_store,
-            paths=self.paths,
-            speak_fn=self._speak_async,
-            parent=self.window,
-        )
-        if wiz.exec() == FirstRunWizard.DialogCode.Accepted:
-            self._reload_runtime_from_settings()
+        """Open first-run setup directly inside the unified modern Settings hub."""
+        self.open_settings(section="model", first_run_mode=True)
 
     def _on_submit_text(self) -> None:
         text = self.window.text_input.text().strip()
@@ -402,7 +566,7 @@ class MineVoiceController:
         self.submit_user_text(text)
 
     def submit_user_text(self, text: str) -> None:
-        """Dispatch user text (typed or spoken) to confirmation dialog or AgentLoop."""
+        """Dispatch user text (typed or spoken) to confirmation dialog, Gemini Live, or AgentLoop."""
         if (
             self._active_confirm_dialog is not None
             and self._active_confirm_dialog.handle_voice_utterance(text) is not None
@@ -538,7 +702,7 @@ class MineVoiceController:
             )
 
     def stop_active_work(self) -> None:
-        """Stop TTS playback, listening, agent loop, and computer-use immediately."""
+        """Stop TTS playback, listening, Gemini Live, agent loop, and computer-use immediately."""
         self._listening = False
         self._manual_stop_requested = False
         if self._capturer is not None:
@@ -548,6 +712,7 @@ class MineVoiceController:
         self.gemini_live.stop_all()
         trigger_emergency_stop()
         self.window.talk_btn.setText("صحبت")
+        self.window.set_partial_caption("")
         self.window.set_state("idle")
 
     def _confirm_via_dialog(self, req: ConfirmationRequest) -> bool:
@@ -592,9 +757,9 @@ class MineVoiceController:
         elif etype == EventType.AUDIO_LEVEL:
             self.window.orb.set_audio_level(float(data.get("level", 0.0)))
         elif etype == EventType.STT_PARTIAL:
-            self.window.partial_label.setText(str(data.get("text", "")))
+            self.window.set_partial_caption(str(data.get("text", "")))
         elif etype == EventType.STT_FINAL:
-            self.window.partial_label.setText("")
+            self.window.set_partial_caption("")
         elif etype == EventType.USER_MESSAGE:
             self.window.transcript.add_message("user", str(data.get("text", "")))
         elif etype == EventType.AGENT_DELTA:
@@ -604,11 +769,12 @@ class MineVoiceController:
         elif etype == EventType.TOOL_START:
             self.window.transcript.add_message("tool", f"در حال اجرا: {data.get('name', '')}")
         elif etype == EventType.ERROR:
-            self.window.partial_label.setText("")
             err_text = str(data.get("message", "خطای نامشخص"))
+            self.window.set_partial_caption(f"خطا: {err_text}")
             self.window.transcript.add_message("tool", f"خطا: {err_text}")
-        elif etype == EventType.COMPUTER_USE_STEP and self.activity_window is not None:
-            self.activity_window.append_live_step(
+            QTimer.singleShot(5000, lambda: self.window.set_partial_caption(""))
+        elif etype == EventType.COMPUTER_USE_STEP and self._active_settings_dialog is not None:
+            self._active_settings_dialog.append_live_step(
                 str(data.get("action", "")),
                 str(data.get("detail", "")),
                 ok=bool(data.get("ok", True)),

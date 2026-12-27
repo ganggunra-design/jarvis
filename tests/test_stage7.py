@@ -35,10 +35,15 @@ def test_qt_widgets_and_voice_flows_offscreen(
 
     qtbot = request.getfixturevalue("qtbot")
 
-    # 1) Orb & MainWindow state transitions
+    # 1) Orb & MainWindow compact orb-first state transitions
     win = MineVoiceMainWindow()
     qtbot.addWidget(win)
     assert win.layoutDirection() == Qt.LayoutDirection.RightToLeft
+    assert win.is_expanded is False
+    assert win.card.isVisible() is False
+    win.set_expanded(True)
+    assert win.is_expanded is True
+    win.set_expanded(False)
     for state in ("idle", "listening", "thinking", "speaking"):
         win.set_state(state)
         assert win.orb.state == state
@@ -61,7 +66,7 @@ def test_qt_widgets_and_voice_flows_offscreen(
     qtbot.addWidget(dlg)
     assert dlg.handle_voice_utterance("بله تأیید") is True
 
-    # 4) Activity, Settings, and Voice-driven Wizard (Ollama zero-typing flow)
+    # 4) Unified Settings hub (Model, Audio, Embedded Activity, Behavior) & Voice Wizard
     db = MineVoiceDB(paths=isolated_paths)
     try:
         act = ActivityWindow(db=db)
@@ -75,6 +80,9 @@ def test_qt_widgets_and_voice_flows_offscreen(
         qtbot.addWidget(sdlg)
         assert sdlg.model_combo.isEditable() is True
         assert sdlg.model_combo.count() >= 1
+        sdlg.open_section("activity")
+        sdlg.append_live_step("open_app", "تست یکپارچه")
+        assert sdlg.activity_table.rowCount() >= 1
 
         wiz = FirstRunWizard(settings=settings, keyring_store=kr, paths=isolated_paths)
         qtbot.addWidget(wiz)

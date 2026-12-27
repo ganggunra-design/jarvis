@@ -1,4 +1,4 @@
-"""Voice-first RTL confirmation dialog showing action, command details, and risk level."""
+"""Sleek dark RTL confirmation dialog supporting voice ('بله'/'لغو') or click with 30s timeout."""
 
 from __future__ import annotations
 
@@ -33,18 +33,26 @@ class ConfirmActionDialog(QDialog):
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.setWindowTitle(STRINGS["confirm_title"])
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.resize(440, 290)
+        self.resize(450, 300)
         self._remaining = max(5, int(timeout_sec))
+        self.setStyleSheet(
+            "QDialog { background-color: #0b1120; color: #f8fafc; }"
+            "QLabel { color: #cbd5e1; }"
+            "QPlainTextEdit { background-color: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 10px; padding: 8px; }"
+            "QPushButton { background-color: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 9px; padding: 8px 16px; }"
+            "QPushButton:hover { background-color: #334155; }"
+        )
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
 
         risk_labels = {
             "read": ("کم‌خطر (خواندنی)", "#38bdf8"),
             "write": ("تغییردهنده", "#f59e0b"),
-            "danger": ("حساس / خطرناک", "#ef4444"),
+            "danger": ("حساس / خطرناک", "#f87171"),
         }
-        risk_fa, risk_color = risk_labels.get(risk, ("حساس", "#ef4444"))
+        risk_fa, risk_color = risk_labels.get(risk, ("حساس", "#f87171"))
 
         self.risk_label = QLabel(f"سطح ریسک: {risk_fa}", self)
         self.risk_label.setStyleSheet(f"color: {risk_color}; font-weight: bold;")
@@ -52,7 +60,7 @@ class ConfirmActionDialog(QDialog):
 
         self.action_label = QLabel(f"اقدام: {action}", self)
         self.action_label.setWordWrap(True)
-        self.action_label.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.action_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #f8fafc;")
         layout.addWidget(self.action_label)
 
         self.details_box = QPlainTextEdit(details, self)
@@ -65,10 +73,14 @@ class ConfirmActionDialog(QDialog):
         layout.addWidget(self.voice_hint)
 
         self.countdown_label = QLabel(self)
+        self.countdown_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
         layout.addWidget(self.countdown_label)
 
         btn_row = QHBoxLayout()
         self.accept_btn = QPushButton(STRINGS["confirm_accept"], self)
+        self.accept_btn.setStyleSheet(
+            "background-color: #0ea5e9; color: #ffffff; border: none; font-weight: bold;"
+        )
         self.reject_btn = QPushButton(STRINGS["confirm_reject"], self)
         self.accept_btn.clicked.connect(self.accept)
         self.reject_btn.clicked.connect(self.reject)

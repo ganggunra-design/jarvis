@@ -1,4 +1,4 @@
-"""Voice-guided first-run onboarding wizard (Mic -> STT Model -> Voice -> Provider/Key -> Hotkey)."""
+"""Voice-guided first-run onboarding wizard with model discovery and connection testing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from minevoice.agent.gemini_live import resolve_gemini_api_key
+from minevoice.agent.llm import test_connection_and_list_models
 from minevoice.audio.capture import list_input_devices
 from minevoice.audio.stt import download_stt_model
 from minevoice.audio.tts import fetch_piper_voice
@@ -54,14 +57,32 @@ class _ModelDownloadThread(QThread):
             self.finished_ok.emit(False, f"خطا در دانلود مدل: {exc}")
 
 
+class _ConnectionTestThread(QThread):
+    completed = Signal(bool, list, str)
+
+    def __init__(self, provider: ProviderId, base_url: str, api_key: str | None) -> None:
+        super().__init__()
+        self.provider = provider
+        self.base_url = base_url
+        self.api_key = api_key
+
+    def run(self) -> None:
+        ok, models, msg = test_connection_and_list_models(
+            provider=self.provider,
+            base_url=self.base_url,
+            api_key=self.api_key,
+        )
+        self.completed.emit(ok, models, msg)
+
+
 class FirstRunWizard(QDialog):
-    """5-step voice-guided first-run wizard supporting zero-typing Ollama setup."""
+    """5-step voice-guided first-run wizard supporting zero-typing Ollama or cloud API setup."""
 
     STEP_PROMPTS = [
         "گام اول: میکروفون پیش‌فرض را انتخاب کنید یا بگویید بعدی.",
         "گام دوم: اندازه‌ی مدل گفتار را انتخاب کنید؛ یک برای دقیق (large-v3-turbo) یا دو برای سریع (small).",
         "گام سوم: صدای فارسی دستیار را انتخاب کنید؛ امیر، گنجی یا گیرو.",
-        "گام چهارم: سرویس‌دهنده‌ی هوش مصنوعی را بگویید؛ اولاما (آفلاین)، اوپن‌ای‌آی، جمینی یا اوپن‌روتر.",
+        "گام چهارم: سرویس‌دهنده، کلید API و مدل هوش مصنوعی را انتخاب و تست کنید.",
         "گام پنجم: میان‌بر صحبت Ctrl+Space است. برای پایان بگویید تمام یا تأیید.",
     ]
 
@@ -80,10 +101,11 @@ class FirstRunWizard(QDialog):
         self.paths = paths
         self._speak_fn = speak_fn
         self._dl_thread: _ModelDownloadThread | None = None
+        self._conn_thread: _ConnectionTestThread | None = None
 
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.setWindowTitle("راه‌اندازی اولیه‌ی ماین‌ویس")
-        self.resize(500, 360)
+        self.resize(560, 420)
 
         root = QVBoxLayout(self)
         self.prompt_label = QLabel(self.STEP_PROMPTS[0], self)
@@ -109,13 +131,22 @@ class FirstRunWizard(QDialog):
         p1 = QWidget(self)
         l1 = QVBoxLayout(p1)
         self.stt_combo = QComboBox(p1)
-        self.stt_combo.addItem("دقیق — large-v3-turbo", "large-v3-turbo")
-        self.stt_combo.addItem("سبک و سریع — small", "small")
+        self.stt_combo.addItem("دقیق — large-v3-turbo (~1.6 GB)", "large-v3-turbo")
+        self.stt_combo.addItem("سبک و سریع — small (~500 MB)", "small")
+        self.stt_combo.addItem("متوسط — medium (~1.5 GB)", "medium")
+        self.stt_combo.addItem("خیلی سبک — base (~150 MB)", "base")
         self.download_btn = QPushButton("دانلود مدل گفتار و صدا", p1)
         self.download_btn.clicked.connect(self.start_model_download)
         self.dl_progress = QProgressBar(p1)
         self.dl_status = QLabel("آماده برای دریافت", p1)
+        self.dl_status.setWordWrap(True)
+        live_note = QLabel(
+            "نکته: اگر در گام ۴ «جمینی لایو صوتی (Gemini Live)» را انتخاب کنید، نیازی به دانلود این مدل‌ها نیست و صدا مستقیماً پردازش می‌شود.",
+            p1,
+        )
+        live_note.setWordWrap(True)
         l1.addWidget(self.stt_combo)
+        l1.addWidget(live_note)
         l1.addWidget(self.download_btn)
         l1.addWidget(self.dl_progress)
         l1.addWidget(self.dl_status)
@@ -132,17 +163,38 @@ class FirstRunWizard(QDialog):
         l2.addWidget(self.voice_combo)
         self.stack.addWidget(p2)
 
-        # Page 3: Provider + optional API Key (Ollama needs zero typing)
+        # Page 3: Provider + base_url + API Key + editable Model selector + Test Connection
         p3 = QWidget(self)
-        l3 = QVBoxLayout(p3)
+        l3 = QFormLayout(p3)
         self.provider_combo = QComboBox(p3)
         for pid, spec in PROVIDERS.items():
             self.provider_combo.addItem(spec.label_fa, pid)
+        self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
+
+        self.base_url_edit = QLineEdit(p3)
         self.api_key_edit = QLineEdit(p3)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_key_edit.setPlaceholderText("کلید API (برای Ollama نیازی نیست)")
-        l3.addWidget(self.provider_combo)
-        l3.addWidget(self.api_key_edit)
+
+        model_row = QHBoxLayout()
+        self.model_combo = QComboBox(p3)
+        self.model_combo.setEditable(True)
+        self.test_conn_btn = QPushButton("تست و دریافت مدل‌ها", p3)
+        self.test_conn_btn.clicked.connect(self._test_connection)
+        model_row.addWidget(self.model_combo, stretch=1)
+        model_row.addWidget(self.test_conn_btn)
+
+        self.conn_status_label = QLabel(
+            "برای مشاهده‌ی مدل‌های واقعی روی «تست و دریافت مدل‌ها» بزنید.",
+            p3,
+        )
+        self.conn_status_label.setWordWrap(True)
+
+        l3.addRow("سرویس‌دهنده:", self.provider_combo)
+        l3.addRow("نشانی API (base_url):", self.base_url_edit)
+        l3.addRow("کلید API:", self.api_key_edit)
+        l3.addRow("انتخاب مدل:", model_row)
+        l3.addRow("وضعیت اتصال:", self.conn_status_label)
         self.stack.addWidget(p3)
 
         # Page 4: Hotkey & finish
@@ -166,7 +218,49 @@ class FirstRunWizard(QDialog):
         nav.addWidget(self.finish_btn)
         root.addLayout(nav)
 
+        self._on_provider_changed()
         self._sync_step_ui()
+
+    def _on_provider_changed(self) -> None:
+        pid: ProviderId = self.provider_combo.currentData()
+        spec = PROVIDERS[pid]
+        self.base_url_edit.setText(spec.default_base_url)
+        self._populate_models(list(spec.recommended_models), preferred=spec.default_model)
+
+    def _populate_models(self, models: list[str], *, preferred: str = "") -> None:
+        current = preferred or self.model_combo.currentText().strip()
+        self.model_combo.clear()
+        seen: set[str] = set()
+        for m in models:
+            if m and m not in seen:
+                self.model_combo.addItem(m)
+                seen.add(m)
+        if current and current not in seen:
+            self.model_combo.insertItem(0, current)
+        if current:
+            self.model_combo.setCurrentText(current)
+
+    def _test_connection(self) -> None:
+        pid: ProviderId = self.provider_combo.currentData()
+        base_url = self.base_url_edit.text().strip() or PROVIDERS[pid].default_base_url
+        raw_key = (
+            self.api_key_edit.text().strip()
+            or self.keyring_store.get_api_key(pid)
+            or resolve_gemini_api_key(self.keyring_store, pid)
+        )
+        self.test_conn_btn.setEnabled(False)
+        self.conn_status_label.setText("در حال بررسی اتصال و دریافت فهرست مدل‌ها…")
+        self._conn_thread = _ConnectionTestThread(pid, base_url, raw_key)
+        self._conn_thread.completed.connect(self._on_connection_tested)
+        self._conn_thread.start()
+
+    def _on_connection_tested(self, ok: bool, models: list[str], message: str) -> None:
+        self.test_conn_btn.setEnabled(True)
+        color = "#15803d" if ok else "#b91c1c"
+        self.conn_status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.conn_status_label.setText(message)
+        if models:
+            self._populate_models(models)
 
     def _sync_step_ui(self) -> None:
         idx = self.stack.currentIndex()
@@ -241,7 +335,8 @@ class FirstRunWizard(QDialog):
                     pid in text
                     or ("اولاما" in text and pid == "ollama")
                     or ("آفلاین" in text and pid == "ollama")
-                    or ("جمینی" in text and pid == "gemini")
+                    or ("لایو" in text and pid == "gemini_live")
+                    or ("جمینی" in text and "لایو" not in text and pid == "gemini")
                     or ("اوپن" in text and pid == "openai")
                 ):
                     self.provider_combo.setCurrentIndex(i)
@@ -266,8 +361,8 @@ class FirstRunWizard(QDialog):
         self.settings.stt_model_size = self.stt_combo.currentData()
         self.settings.piper_voice = self.voice_combo.currentData()
         self.settings.provider = pid
-        self.settings.base_url = spec.default_base_url
-        self.settings.model_name = spec.default_model
+        self.settings.base_url = self.base_url_edit.text().strip() or spec.default_base_url
+        self.settings.model_name = self.model_combo.currentText().strip() or spec.default_model
         self.settings.ptt_hotkey = self.hotkey_edit.text().strip() or "Ctrl+Space"
         self.settings.first_run_completed = True
 

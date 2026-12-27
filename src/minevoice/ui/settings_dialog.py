@@ -1,8 +1,8 @@
-"""Tabbed RTL settings dialog: Model & Key (keyring), Audio, and Behavior/Safety."""
+"""Tabbed RTL settings dialog: Model & Key (keyring + live model fetch), Audio, Behavior."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from minevoice.agent.gemini_live import resolve_gemini_api_key
+from minevoice.agent.llm import test_connection_and_list_models
 from minevoice.audio.capture import list_input_devices, measure_microphone_level
 from minevoice.config import (
     PROVIDERS,
@@ -32,6 +34,24 @@ from minevoice.i18n.fa import STRINGS
 from minevoice.logging_setup import register_secret_for_redaction
 from minevoice.paths import AppPaths
 from minevoice.store.db import MineVoiceDB
+
+
+class _SettingsConnTestThread(QThread):
+    completed = Signal(bool, list, str)
+
+    def __init__(self, provider: ProviderId, base_url: str, api_key: str | None) -> None:
+        super().__init__()
+        self.provider = provider
+        self.base_url = base_url
+        self.api_key = api_key
+
+    def run(self) -> None:
+        ok, models, msg = test_connection_and_list_models(
+            provider=self.provider,
+            base_url=self.base_url,
+            api_key=self.api_key,
+        )
+        self.completed.emit(ok, models, msg)
 
 
 class SettingsDialog(QDialog):
@@ -51,10 +71,11 @@ class SettingsDialog(QDialog):
         self.keyring_store = keyring_store
         self.paths = paths
         self.db = db
+        self._conn_thread: _SettingsConnTestThread | None = None
 
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self.setWindowTitle("تنظیمات ماین‌ویس")
-        self.resize(540, 480)
+        self.resize(580, 500)
 
         root = QVBoxLayout(self)
         self.tabs = QTabWidget(self)
@@ -86,22 +107,35 @@ class SettingsDialog(QDialog):
         self.provider_combo.currentIndexChanged.connect(self._on_provider_changed)
 
         self.base_url_edit = QLineEdit(tab)
-        self.model_edit = QLineEdit(tab)
-        self.vision_model_edit = QLineEdit(tab)
+
+        model_row = QHBoxLayout()
+        self.model_combo = QComboBox(tab)
+        self.model_combo.setEditable(True)
+        self.test_conn_btn = QPushButton("تست اتصال و دریافت مدل‌ها", tab)
+        self.test_conn_btn.clicked.connect(self._test_connection)
+        model_row.addWidget(self.model_combo, stretch=1)
+        model_row.addWidget(self.test_conn_btn)
+
+        self.vision_model_combo = QComboBox(tab)
+        self.vision_model_combo.setEditable(True)
 
         key_row = QHBoxLayout()
         self.api_key_edit = QLineEdit(tab)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("برای تغییر کلید جدید وارد کنید…")
+        self.api_key_edit.setPlaceholderText("برای تغییر، کلید جدید وارد کنید…")
         self.key_status_label = QLabel(tab)
         key_row.addWidget(self.api_key_edit)
         key_row.addWidget(self.key_status_label)
 
+        self.conn_status_label = QLabel("", tab)
+        self.conn_status_label.setWordWrap(True)
+
         form.addRow("سرویس‌دهنده:", self.provider_combo)
         form.addRow("نشانی پایه (base_url):", self.base_url_edit)
-        form.addRow("نام مدل:", self.model_edit)
-        form.addRow("مدل بینایی (اختیاری):", self.vision_model_edit)
         form.addRow("کلید API (در Credential Manager):", key_row)
+        form.addRow("مدل اصلی:", model_row)
+        form.addRow("مدل بینایی (اختیاری):", self.vision_model_combo)
+        form.addRow("وضعیت اتصال:", self.conn_status_label)
         self.tabs.addTab(tab, "مدل و کلید")
 
     def _build_audio_tab(self) -> None:
@@ -183,13 +217,47 @@ class SettingsDialog(QDialog):
         form.addRow("گزارش فعالیت:", audit_row)
         self.tabs.addTab(tab, "رفتار و ایمنی")
 
+    def _populate_models(
+        self, models: list[str], *, preferred: str = "", vision_preferred: str | None = None
+    ) -> None:
+        cur_main = preferred or self.model_combo.currentText().strip()
+        cur_vision = (
+            vision_preferred
+            if vision_preferred is not None
+            else self.vision_model_combo.currentText().strip()
+        )
+        self.model_combo.clear()
+        self.vision_model_combo.clear()
+        self.vision_model_combo.addItem("")
+
+        seen: set[str] = set()
+        for m in models:
+            if m and m not in seen:
+                self.model_combo.addItem(m)
+                self.vision_model_combo.addItem(m)
+                seen.add(m)
+        if cur_main and cur_main not in seen:
+            self.model_combo.insertItem(0, cur_main)
+        if cur_main:
+            self.model_combo.setCurrentText(cur_main)
+        if cur_vision and cur_vision not in seen:
+            self.vision_model_combo.insertItem(1, cur_vision)
+        self.vision_model_combo.setCurrentText(cur_vision)
+
     def _load_values(self) -> None:
+        self.provider_combo.blockSignals(True)
         idx = self.provider_combo.findData(self.settings.provider)
         if idx >= 0:
             self.provider_combo.setCurrentIndex(idx)
-        self.base_url_edit.setText(self.settings.base_url)
-        self.model_edit.setText(self.settings.model_name)
-        self.vision_model_edit.setText(self.settings.vision_model_name)
+        self.provider_combo.blockSignals(False)
+
+        spec = PROVIDERS[self.settings.provider]
+        self.base_url_edit.setText(self.settings.base_url or spec.default_base_url)
+        self._populate_models(
+            list(spec.recommended_models),
+            preferred=self.settings.model_name or spec.default_model,
+            vision_preferred=self.settings.vision_model_name,
+        )
         self._refresh_key_status()
 
         mic_idx = self.mic_combo.findData(self.settings.input_device or "")
@@ -216,16 +284,49 @@ class SettingsDialog(QDialog):
         self.minimized_chk.setChecked(self.settings.start_minimized)
 
     def _refresh_key_status(self) -> None:
-        pid = str(self.provider_combo.currentData() or self.settings.provider)
-        has_key = self.keyring_store.has_api_key(pid)
+        pid: ProviderId = self.provider_combo.currentData() or self.settings.provider
+        has_key = bool(
+            self.keyring_store.get_api_key(pid) or resolve_gemini_api_key(self.keyring_store, pid)
+        )
         self.key_status_label.setText(STRINGS["key_saved"] if has_key else STRINGS["key_missing"])
 
     def _on_provider_changed(self) -> None:
         pid: ProviderId = self.provider_combo.currentData()
         spec = PROVIDERS[pid]
         self.base_url_edit.setText(spec.default_base_url)
-        self.model_edit.setText(spec.default_model)
+        self._populate_models(list(spec.recommended_models), preferred=spec.default_model)
+        if pid == "gemini_live":
+            self.conn_status_label.setStyleSheet("color: #0284c7;")
+            self.conn_status_label.setText(
+                "در حالت جمینی لایو صوتی، صدا مستقیماً ارسال و پخش می‌شود و نیازی به Whisper/Piper نیست."
+            )
+        else:
+            self.conn_status_label.setStyleSheet("")
+            self.conn_status_label.setText("")
         self._refresh_key_status()
+
+    def _test_connection(self) -> None:
+        pid: ProviderId = self.provider_combo.currentData()
+        base_url = self.base_url_edit.text().strip() or PROVIDERS[pid].default_base_url
+        raw_key = (
+            self.api_key_edit.text().strip()
+            or self.keyring_store.get_api_key(pid)
+            or resolve_gemini_api_key(self.keyring_store, pid)
+        )
+        self.test_conn_btn.setEnabled(False)
+        self.conn_status_label.setStyleSheet("")
+        self.conn_status_label.setText("در حال بررسی اتصال و دریافت فهرست مدل‌ها…")
+        self._conn_thread = _SettingsConnTestThread(pid, base_url, raw_key)
+        self._conn_thread.completed.connect(self._on_connection_tested)
+        self._conn_thread.start()
+
+    def _on_connection_tested(self, ok: bool, models: list[str], message: str) -> None:
+        self.test_conn_btn.setEnabled(True)
+        color = "#15803d" if ok else "#b91c1c"
+        self.conn_status_label.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.conn_status_label.setText(message)
+        if models:
+            self._populate_models(models)
 
     def _test_mic(self) -> None:
         try:
@@ -242,9 +343,13 @@ class SettingsDialog(QDialog):
     def _on_save(self) -> None:
         pid: ProviderId = self.provider_combo.currentData()
         self.settings.provider = pid
-        self.settings.base_url = self.base_url_edit.text().strip()
-        self.settings.model_name = self.model_edit.text().strip() or PROVIDERS[pid].default_model
-        self.settings.vision_model_name = self.vision_model_edit.text().strip()
+        self.settings.base_url = (
+            self.base_url_edit.text().strip() or PROVIDERS[pid].default_base_url
+        )
+        self.settings.model_name = (
+            self.model_combo.currentText().strip() or PROVIDERS[pid].default_model
+        )
+        self.settings.vision_model_name = self.vision_model_combo.currentText().strip()
 
         new_key = self.api_key_edit.text().strip()
         if new_key:

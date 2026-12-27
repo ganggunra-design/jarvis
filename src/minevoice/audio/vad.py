@@ -34,7 +34,7 @@ class VoiceActivityDetector:
         silence_ms: int = 900,
         min_speech_ms: int = 200,
         max_utterance_ms: int = 30_000,
-        energy_threshold: float = 0.015,
+        energy_threshold: float = 0.005,
     ) -> None:
         if frame_ms not in (10, 20, 30):
             raise ValueError("frame_ms برای VAD باید ۱۰، ۲۰ یا ۳۰ میلی‌ثانیه باشد.")

@@ -32,7 +32,18 @@ hiddenimports = [
     "uiautomation",
 ]
 
-for pkg in ("ctranslate2", "onnxruntime", "faster_whisper", "webrtcvad"):
+for pkg in (
+    "ctranslate2",
+    "onnxruntime",
+    "faster_whisper",
+    "webrtcvad",
+    "sounddevice",
+    "av",
+    "certifi",
+    "keyring",
+    "google.genai",
+    "websockets",
+):
     try:
         d, b, h = collect_all(pkg)
         datas.extend(d)

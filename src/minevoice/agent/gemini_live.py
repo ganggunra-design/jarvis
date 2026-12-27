@@ -1,0 +1,710 @@
+"""Native Gemini Live API (WebSocket bidirectional audio + function calling) controller."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import queue
+import threading
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+from minevoice.agent.prompts import build_system_prompt
+from minevoice.audio.capture import AudioCapturer, compute_rms_level
+from minevoice.config import PROVIDERS, KeyringStore, ProviderId, Settings
+from minevoice.events import EventBus, EventType
+from minevoice.safety import (
+    ConfirmationCoordinator,
+    check_blacklist,
+    get_confirmation_coordinator,
+    requires_confirmation,
+)
+from minevoice.store.db import MineVoiceDB
+from minevoice.tools.registry import ToolContext, ToolRegistry, ToolResult
+
+logger = logging.getLogger("minevoice.agent.gemini_live")
+
+LIVE_OUTPUT_SAMPLE_RATE = 24_000
+LIVE_INPUT_MIME_TYPE = "audio/pcm;rate=16000"
+
+_SCHEMA_TYPE_MAP: dict[str, types.Type] = {
+    "string": types.Type.STRING,
+    "number": types.Type.NUMBER,
+    "integer": types.Type.INTEGER,
+    "boolean": types.Type.BOOLEAN,
+    "array": types.Type.ARRAY,
+    "object": types.Type.OBJECT,
+}
+
+
+def resolve_gemini_api_key(keyring_store: KeyringStore, provider: ProviderId) -> str | None:
+    """Resolve Gemini API key across 'gemini_live' and 'gemini' keyring slots seamlessly."""
+    primary = keyring_store.get_api_key(provider)
+    if primary:
+        return primary
+    if provider == "gemini_live":
+        return keyring_store.get_api_key("gemini")
+    if provider == "gemini":
+        return keyring_store.get_api_key("gemini_live")
+    return None
+
+
+def build_gemini_live_client(api_key: str) -> genai.Client:
+    """Create a google-genai client pinned to v1beta (required by BidiGenerateContent)."""
+    cleaned = api_key.strip()
+    if not cleaned:
+        raise RuntimeError("کلید API جمینی وارد نشده است. در تنظیمات ← مدل و کلید آن را وارد کنید.")
+    return genai.Client(api_key=cleaned, http_options={"api_version": "v1beta"})
+
+
+def list_gemini_live_models(api_key: str) -> list[str]:
+    """Validate a Gemini API key and return curated + discovered live audio models."""
+    client = build_gemini_live_client(api_key)
+    discovered: list[str] = []
+    for model in client.models.list():
+        raw_name = str(getattr(model, "name", "") or "").strip()
+        clean_name = raw_name.removeprefix("models/")
+        if not clean_name:
+            continue
+        lowered = clean_name.lower()
+        if "live" in lowered or "native-audio" in lowered:
+            discovered.append(clean_name)
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for mid in [*PROVIDERS["gemini_live"].recommended_models, *sorted(discovered)]:
+        if mid and mid not in seen:
+            ordered.append(mid)
+            seen.add(mid)
+    return ordered
+
+
+def _json_schema_to_genai_schema(node: dict[str, Any]) -> types.Schema:
+    """Recursively convert sanitized OpenAI JSON schema dict to google.genai.types.Schema."""
+    raw_type = str(node.get("type", "object")).lower()
+    genai_type = _SCHEMA_TYPE_MAP.get(raw_type, types.Type.STRING)
+
+    kwargs: dict[str, Any] = {"type": genai_type}
+    if node.get("description"):
+        kwargs["description"] = str(node["description"])
+    if isinstance(node.get("enum"), list) and node["enum"]:
+        kwargs["enum"] = [str(v) for v in node["enum"]]
+
+    if genai_type == types.Type.OBJECT:
+        raw_props = node.get("properties")
+        props: dict[str, types.Schema] = {}
+        if isinstance(raw_props, dict):
+            for prop_name, prop_schema in raw_props.items():
+                if isinstance(prop_schema, dict):
+                    props[str(prop_name)] = _json_schema_to_genai_schema(prop_schema)
+        if props:
+            kwargs["properties"] = props
+        raw_req = node.get("required")
+        if isinstance(raw_req, list):
+            valid_req = [str(r) for r in raw_req if str(r) in props]
+            if valid_req:
+                kwargs["required"] = valid_req
+
+    elif genai_type == types.Type.ARRAY:
+        raw_items = node.get("items")
+        if isinstance(raw_items, dict):
+            kwargs["items"] = _json_schema_to_genai_schema(raw_items)
+        else:
+            kwargs["items"] = types.Schema(type=types.Type.STRING)
+
+    return types.Schema(**kwargs)
+
+
+def build_gemini_function_declarations(registry: ToolRegistry) -> list[types.FunctionDeclaration]:
+    """Export all MineVoice registry tools as Gemini Live FunctionDeclaration definitions."""
+    declarations: list[types.FunctionDeclaration] = []
+    for spec in registry.list_tools():
+        schema_dict = spec.openai_schema()["function"]
+        params_dict = schema_dict.get("parameters") or {}
+        props = params_dict.get("properties") if isinstance(params_dict, dict) else None
+        parameters = (
+            _json_schema_to_genai_schema(params_dict)
+            if isinstance(props, dict) and len(props) > 0
+            else None
+        )
+        declarations.append(
+            types.FunctionDeclaration(
+                name=spec.name,
+                description=schema_dict["description"],
+                parameters=parameters,
+            )
+        )
+    return declarations
+
+
+class _LiveAudioPlayer:
+    """Thread-safe 24kHz PCM16 speaker stream with instant barge-in queue clearing."""
+
+    def __init__(self, on_audio_chunk: Callable[[bytes], None] | None = None) -> None:
+        self._on_audio_chunk = on_audio_chunk
+        self._queue: queue.Queue[bytes | None] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._playing = threading.Event()
+        self._lock = threading.Lock()
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing.is_set()
+
+    def ensure_started(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def enqueue(self, pcm_24k: bytes) -> None:
+        if not pcm_24k:
+            return
+        if self._on_audio_chunk is not None:
+            self._on_audio_chunk(pcm_24k)
+        self.ensure_started()
+        self._queue.put(pcm_24k)
+
+    def clear(self) -> None:
+        """Drop all queued audio immediately for barge-in or stop."""
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._playing.clear()
+
+    def close(self) -> None:
+        self.clear()
+        self._stop_event.set()
+        self._queue.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+
+    def _run(self) -> None:
+        if self._on_audio_chunk is not None:
+            # External sink (tests/custom output) handles playback directly.
+            while not self._stop_event.is_set():
+                item = self._queue.get()
+                if item is None:
+                    break
+            return
+
+        stream = None
+        try:
+            import sounddevice as sd
+
+            stream = sd.RawOutputStream(
+                samplerate=LIVE_OUTPUT_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                blocksize=2400,
+            )
+            stream.start()
+            while not self._stop_event.is_set():
+                try:
+                    chunk = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    self._playing.clear()
+                    continue
+                if chunk is None:
+                    break
+                self._playing.set()
+                stream.write(chunk)
+        except Exception as exc:
+            logger.debug("Live audio output stream unavailable: %s", exc)
+        finally:
+            self._playing.clear()
+            if stream is not None:
+                with contextlib.suppress(Exception):
+                    stream.stop()
+                    stream.close()
+
+
+class GeminiLiveController:
+    """Manages bidirectional Gemini Live native-audio sessions with MineVoice tools & safety."""
+
+    def __init__(
+        self,
+        *,
+        registry: ToolRegistry,
+        settings: Settings,
+        keyring_store: KeyringStore,
+        db: MineVoiceDB,
+        event_bus: EventBus | None = None,
+        confirmation: ConfirmationCoordinator | None = None,
+        session_id: str | None = None,
+        client_factory: Callable[[str], genai.Client] | None = None,
+        on_audio_chunk: Callable[[bytes], None] | None = None,
+    ) -> None:
+        self.registry = registry
+        self.settings = settings
+        self.keyring_store = keyring_store
+        self.db = db
+        self.event_bus = event_bus or EventBus()
+        self.confirmation = confirmation or get_confirmation_coordinator()
+        self.session_id = session_id or f"live-{uuid.uuid4().hex[:10]}"
+        self._client_factory = client_factory or build_gemini_live_client
+        self._player = _LiveAudioPlayer(on_audio_chunk=on_audio_chunk)
+
+        self._cancel_event = threading.Event()
+        self._session_lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._session: Any = None
+        self._session_ready = threading.Event()
+        self._session_error: Exception | None = None
+        self._stop_session_async_event: asyncio.Event | None = None
+
+        self._mic_streaming = False
+        self._mic_thread: threading.Thread | None = None
+        self._capturer: AudioCapturer | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        return self._session is not None and self._loop is not None
+
+    @property
+    def is_mic_streaming(self) -> bool:
+        return self._mic_streaming
+
+    def _emit(self, event_type: EventType, **data: Any) -> None:
+        self.event_bus.emit(event_type, **data)
+
+    def _build_live_config(self) -> types.LiveConnectConfig:
+        facts = self.db.search_facts("", limit=5)
+        system_prompt = build_system_prompt(facts)
+        declarations = build_gemini_function_declarations(self.registry)
+        voice_name = (self.settings.live_voice_name or "Zephyr").strip() or "Zephyr"
+        tools = [types.Tool(function_declarations=declarations)] if declarations else None
+        return types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
+                )
+            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            system_instruction=system_prompt,
+            tools=tools,
+        )
+
+    def ensure_connected(self, timeout_sec: float = 15.0) -> None:
+        """Open a Gemini Live WebSocket session in the background asyncio loop if not active."""
+        with self._session_lock:
+            if self.is_connected:
+                return
+            api_key = resolve_gemini_api_key(self.keyring_store, self.settings.provider)
+            if not api_key:
+                raise RuntimeError(
+                    "کلید API جمینی وارد نشده است. در تنظیمات ← مدل و کلید آن را وارد کنید."
+                )
+
+            self._cancel_event.clear()
+            self._session_ready.clear()
+            self._session_error = None
+            self._loop_thread = threading.Thread(
+                target=self._run_loop_thread,
+                args=(api_key,),
+                daemon=True,
+            )
+            self._loop_thread.start()
+
+        if not self._session_ready.wait(timeout=timeout_sec):
+            self.stop_all()
+            raise RuntimeError("زمان اتصال به سرویس زنده جمینی (Gemini Live) به پایان رسید.")
+        if self._session_error is not None:
+            err = self._session_error
+            self.stop_all()
+            raise err
+
+    def _run_loop_thread(self, api_key: str) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._session_lifecycle(api_key))
+        finally:
+            with contextlib.suppress(Exception):
+                loop.close()
+            self._loop = None
+            self._session = None
+
+    async def _session_lifecycle(self, api_key: str) -> None:
+        client = self._client_factory(api_key)
+        model_id = self.settings.model_name.strip() or PROVIDERS["gemini_live"].default_model
+        config = self._build_live_config()
+        stop_ev = asyncio.Event()
+        self._stop_session_async_event = stop_ev
+
+        try:
+            async with client.aio.live.connect(model=model_id, config=config) as session:
+                self._session = session
+                self._session_ready.set()
+                recv_task = asyncio.create_task(self._receive_loop(session))
+                stop_task = asyncio.create_task(stop_ev.wait())
+                done, pending = await asyncio.wait(
+                    {recv_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task
+                for task in done:
+                    if task is recv_task and not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            raise exc
+        except Exception as exc:
+            logger.warning("Gemini Live session closed/failed: %s", exc)
+            self._session_error = exc
+            if not self._session_ready.is_set():
+                self._session_ready.set()
+            else:
+                self._emit(EventType.ERROR, message=f"خطا در ارتباط Gemini Live: {exc}")
+        finally:
+            self._session = None
+            self._mic_streaming = False
+            self._emit(EventType.STATE_CHANGED, state="idle")
+
+    async def _receive_loop(self, session: Any) -> None:
+        user_buf: list[str] = []
+        assistant_buf: list[str] = []
+        user_committed = False
+        has_output_transcript = False
+
+        def _commit_user_if_needed() -> None:
+            nonlocal user_committed
+            if user_committed:
+                return
+            joined = "".join(user_buf).strip()
+            if joined:
+                self._emit(EventType.STT_FINAL, text="")
+                self._emit(EventType.USER_MESSAGE, text=joined)
+                self.db.add_message(self.session_id, "user", joined)
+                user_committed = True
+
+        async for message in session.receive():
+            if self._cancel_event.is_set():
+                break
+
+            sc = getattr(message, "server_content", None)
+            if sc is not None:
+                if getattr(sc, "interrupted", False):
+                    self._player.clear()
+                    self._emit(EventType.STATE_CHANGED, state="listening")
+
+                in_tx = getattr(sc, "input_transcription", None)
+                if in_tx and getattr(in_tx, "text", None):
+                    user_buf.append(str(in_tx.text))
+                    user_committed = False
+                    self._emit(EventType.STT_PARTIAL, text="".join(user_buf).strip())
+
+                out_tx = getattr(sc, "output_transcription", None)
+                if out_tx and getattr(out_tx, "text", None):
+                    _commit_user_if_needed()
+                    has_output_transcript = True
+                    delta = str(out_tx.text)
+                    assistant_buf.append(delta)
+                    self._emit(EventType.AGENT_DELTA, delta=delta)
+
+                model_turn = getattr(sc, "model_turn", None)
+                if model_turn and getattr(model_turn, "parts", None):
+                    _commit_user_if_needed()
+                    for part in model_turn.parts:
+                        if getattr(part, "thought", False):
+                            continue
+                        inline = getattr(part, "inline_data", None)
+                        if inline and getattr(inline, "data", None):
+                            self._emit(EventType.STATE_CHANGED, state="speaking")
+                            self._player.enqueue(bytes(inline.data))
+                        elif getattr(part, "text", None) and not has_output_transcript:
+                            text_delta = str(part.text)
+                            assistant_buf.append(text_delta)
+                            self._emit(EventType.AGENT_DELTA, delta=text_delta)
+
+                if getattr(sc, "turn_complete", False) or getattr(sc, "generation_complete", False):
+                    _commit_user_if_needed()
+                    reply_text = "".join(assistant_buf).strip()
+                    if reply_text:
+                        self._emit(EventType.AGENT_RESPONSE, text=reply_text)
+                        self.db.add_message(self.session_id, "assistant", reply_text)
+                    elif self._player.is_playing:
+                        self._emit(EventType.AGENT_RESPONSE, text="پاسخ صوتی ارسال شد.")
+                    user_buf.clear()
+                    assistant_buf.clear()
+                    user_committed = False
+                    has_output_transcript = False
+                    if not self._mic_streaming:
+                        self._emit(EventType.STATE_CHANGED, state="idle")
+                    else:
+                        self._emit(EventType.STATE_CHANGED, state="listening")
+
+            tool_call = getattr(message, "tool_call", None)
+            if tool_call and getattr(tool_call, "function_calls", None):
+                _commit_user_if_needed()
+                self._emit(EventType.STATE_CHANGED, state="thinking")
+                loop = asyncio.get_running_loop()
+                responses = await loop.run_in_executor(
+                    None,
+                    self._execute_function_calls,
+                    list(tool_call.function_calls),
+                )
+                await session.send_tool_response(function_responses=responses)
+
+    def _execute_function_calls(
+        self,
+        function_calls: list[Any],
+    ) -> list[types.FunctionResponse]:
+        """Run Gemini Live tool calls through MineVoice blacklist, confirmation & audit rules."""
+        ctx = ToolContext(
+            cancel_event=self._cancel_event,
+            on_progress=lambda msg: self._emit(EventType.TOOL_PROGRESS, message=msg),
+            settings=self.settings,
+            db=self.db,
+            llm=None,
+        )
+        responses: list[types.FunctionResponse] = []
+        for idx, fc in enumerate(function_calls):
+            tool_name = str(getattr(fc, "name", "") or "")
+            call_id = str(getattr(fc, "id", "") or f"live_call_{idx}")
+            raw_args_obj = getattr(fc, "args", None) or {}
+            raw_args_json = json.dumps(raw_args_obj, ensure_ascii=False)
+
+            result = self._execute_single_tool(tool_name, raw_args_json, ctx)
+            payload: dict[str, Any]
+            if result.ok:
+                payload = {"result": result.output or "انجام شد."}
+            else:
+                payload = {"error": result.error or result.output or "خطای نامشخص"}
+
+            responses.append(
+                types.FunctionResponse(
+                    id=call_id,
+                    name=tool_name,
+                    response=payload,
+                )
+            )
+        return responses
+
+    def _execute_single_tool(
+        self,
+        tool_name: str,
+        raw_arguments: str,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        """Enforce ToolRegistry lookup, permanent blacklist, confirmation dialog, and audit."""
+        spec = self.registry.get(tool_name)
+        if spec is None:
+            result = ToolResult(ok=False, output="", error=f"ابزار ناشناخته: {tool_name}")
+            self.db.log_audit(
+                tool_name=tool_name,
+                args=raw_arguments,
+                risk="unknown",
+                approved=False,
+                status="error",
+                output_summary=result.error or "",
+            )
+            return result
+
+        blocked, reason = check_blacklist(f"{tool_name} {raw_arguments}")
+        if blocked:
+            result = ToolResult(ok=False, output="", error=reason)
+            self.db.log_audit(
+                tool_name=tool_name,
+                args=raw_arguments,
+                risk=spec.risk,
+                approved=False,
+                status="blocked",
+                output_summary=reason,
+            )
+            return result
+
+        approved = True
+        if requires_confirmation(spec.risk, self.settings.safety_mode):
+            approved = self.confirmation.request_confirmation(
+                action=f"{spec.description_fa} ({tool_name})",
+                details=raw_arguments,
+                risk=spec.risk,
+            )
+            if not approved:
+                result = ToolResult(
+                    ok=False,
+                    output="",
+                    error="کاربر انجام این کار را تأیید نکرد (لغو شد).",
+                )
+                self.db.log_audit(
+                    tool_name=tool_name,
+                    args=raw_arguments,
+                    risk=spec.risk,
+                    approved=False,
+                    status="rejected",
+                    output_summary=result.error or "",
+                )
+                return result
+
+        self._emit(EventType.TOOL_START, name=tool_name, args=raw_arguments, risk=spec.risk)
+        result = self.registry.execute(tool_name, raw_arguments, ctx=ctx)
+        self.db.log_audit(
+            tool_name=tool_name,
+            args=raw_arguments,
+            risk=spec.risk,
+            approved=approved,
+            status="ok" if result.ok else "error",
+            output_summary=result.output if result.ok else (result.error or ""),
+        )
+        self._emit(
+            EventType.TOOL_END,
+            name=tool_name,
+            ok=result.ok,
+            summary=(result.output if result.ok else result.error) or "",
+        )
+        return result
+
+    def start_mic_stream(self) -> None:
+        """Start streaming raw 16kHz PCM microphone audio directly to Gemini Live."""
+        if self._mic_streaming:
+            return
+        self._player.clear()
+        self._mic_streaming = True
+        self._emit(EventType.STATE_CHANGED, state="listening")
+        self._emit(EventType.STT_PARTIAL, text="در حال اتصال صوتی زنده به جمینی…")
+        self._mic_thread = threading.Thread(target=self._mic_stream_worker, daemon=True)
+        self._mic_thread.start()
+
+    def _mic_stream_worker(self) -> None:
+        try:
+            self.ensure_connected()
+        except Exception as exc:
+            self._mic_streaming = False
+            self._emit(EventType.ERROR, message=f"خطا در اتصال Gemini Live: {exc}")
+            self._emit(EventType.STATE_CHANGED, state="idle")
+            return
+
+        capturer = AudioCapturer(
+            device_name=self.settings.input_device,
+            on_level=lambda lvl: self._emit(EventType.AUDIO_LEVEL, level=lvl),
+        )
+        self._capturer = capturer
+        try:
+            capturer.start()
+            self._emit(EventType.STT_PARTIAL, text="در حال گوش دادن زنده (Gemini Live)…")
+            while self._mic_streaming and self.is_connected:
+                frame = capturer.read_frame(timeout=0.1)
+                if frame is None:
+                    continue
+                if self._player.is_playing and compute_rms_level(frame) > 0.02:
+                    self._player.clear()
+                self._send_audio_frame(frame)
+        except Exception as exc:
+            logger.warning("Gemini Live mic stream error: %s", exc)
+            self._emit(EventType.ERROR, message=f"خطا در ضبط یا ارسال صدای زنده: {exc}")
+        finally:
+            capturer.stop()
+            self._capturer = None
+            self._mic_streaming = False
+            self._send_audio_end()
+
+    def _send_audio_frame(self, pcm_bytes: bytes) -> None:
+        loop = self._loop
+        session = self._session
+        if loop is None or session is None or loop.is_closed():
+            return
+        fut = asyncio.run_coroutine_threadsafe(
+            session.send_realtime_input(
+                audio=types.Blob(data=pcm_bytes, mime_type=LIVE_INPUT_MIME_TYPE)
+            ),
+            loop,
+        )
+        with contextlib.suppress(Exception):
+            fut.result(timeout=2.0)
+
+    def _send_audio_end(self) -> None:
+        loop = self._loop
+        session = self._session
+        if loop is None or session is None or loop.is_closed():
+            return
+        with contextlib.suppress(Exception):
+            fut = asyncio.run_coroutine_threadsafe(
+                session.send_realtime_input(audio_stream_end=True),
+                loop,
+            )
+            fut.result(timeout=2.0)
+
+    def stop_mic_stream(self) -> None:
+        """Stop microphone capture and signal end-of-utterance so Gemini Live replies immediately."""
+        self._mic_streaming = False
+        if self._capturer is not None:
+            self._capturer.stop()
+        self._emit(EventType.STT_PARTIAL, text="")
+        self._emit(EventType.STATE_CHANGED, state="thinking")
+
+    def toggle_mic_stream(self) -> bool:
+        """Toggle live microphone streaming; returns True if now listening."""
+        if self._mic_streaming:
+            self.stop_mic_stream()
+            return False
+        self.start_mic_stream()
+        return True
+
+    def send_text(self, text: str) -> None:
+        """Send a typed Persian message into the active Gemini Live session."""
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        def _bg() -> None:
+            try:
+                self._emit(EventType.STATE_CHANGED, state="thinking")
+                self._emit(EventType.USER_MESSAGE, text=cleaned)
+                self.db.add_message(self.session_id, "user", cleaned)
+                self.ensure_connected()
+                loop = self._loop
+                session = self._session
+                if loop is None or session is None:
+                    raise RuntimeError("نشست زنده جمینی برقرار نشد.")
+                fut = asyncio.run_coroutine_threadsafe(
+                    session.send_client_content(
+                        turns=types.Content(
+                            role="user",
+                            parts=[types.Part(text=cleaned)],
+                        ),
+                        turn_complete=True,
+                    ),
+                    loop,
+                )
+                fut.result(timeout=10.0)
+            except Exception as exc:
+                self._emit(EventType.ERROR, message=f"خطا در ارسال پیام به Gemini Live: {exc}")
+                self._emit(EventType.STATE_CHANGED, state="idle")
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def stop_all(self) -> None:
+        """Immediately halt mic streaming, 24kHz speaker playback, tools, and Live WebSocket."""
+        self._cancel_event.set()
+        self._mic_streaming = False
+        if self._capturer is not None:
+            self._capturer.stop()
+        self._player.clear()
+        loop = self._loop
+        stop_ev = self._stop_session_async_event
+        if loop is not None and stop_ev is not None and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(stop_ev.set)
+        if self._loop_thread is not None and self._loop_thread is not threading.current_thread():
+            self._loop_thread.join(timeout=2.0)
+            self._loop_thread = None
+        self._emit(EventType.STATE_CHANGED, state="idle")

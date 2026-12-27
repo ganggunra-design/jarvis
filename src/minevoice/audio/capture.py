@@ -104,42 +104,86 @@ class AudioCapturer:
         self._stream: Any = None
 
     def start(self) -> None:
-        """Open and start the sounddevice RawInputStream."""
+        """Open and start the sounddevice RawInputStream (resampling if device rejects 16kHz)."""
         sd = _import_sounddevice()
         self._stop_event.clear()
         device_idx = resolve_input_device_index(self.device_name)
 
-        def _callback(
-            indata: bytes,
-            _frames: int,
-            _time_info: object,
-            status: object,
-        ) -> None:
-            if status:
-                logger.debug("Audio input status: %s", status)
-            if self._stop_event.is_set():
-                return
-            chunk = bytes(indata)
-            if self.on_level is not None:
-                self.on_level(compute_rms_level(chunk))
-            try:
-                self._queue.put_nowait(chunk)
-            except queue.Full:
-                # Drop oldest frame if consumer lags slightly
-                try:
-                    self._queue.get_nowait()
-                    self._queue.put_nowait(chunk)
-                except queue.Empty:
-                    pass
+        open_rate = self.sample_rate
+        open_block = self.frame_samples
 
-        self._stream = sd.RawInputStream(
-            samplerate=self.sample_rate,
-            blocksize=self.frame_samples,
-            device=device_idx,
-            channels=CHANNELS,
-            dtype="int16",
-            callback=_callback,
-        )
+        def _make_callback(src_rate: int) -> Any:
+            def _callback(
+                indata: bytes,
+                _frames: int,
+                _time_info: object,
+                status: object,
+            ) -> None:
+                if status:
+                    logger.debug("Audio input status: %s", status)
+                if self._stop_event.is_set():
+                    return
+                raw_bytes = bytes(indata)
+                if src_rate != self.sample_rate and raw_bytes:
+                    arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
+                    target_len = max(1, int(round(arr.size * (self.sample_rate / float(src_rate)))))
+                    resampled = np.interp(
+                        np.linspace(0, max(0, arr.size - 1), target_len),
+                        np.arange(arr.size),
+                        arr,
+                    )
+                    chunk = np.clip(np.rint(resampled), -32768, 32767).astype(np.int16).tobytes()
+                else:
+                    chunk = raw_bytes
+
+                if self.on_level is not None:
+                    self.on_level(compute_rms_level(chunk))
+
+                # Slice into exact 20ms frame_samples*2 chunks so VAD always sees uniform frames
+                frame_bytes = self.frame_samples * 2
+                for offset in range(0, len(chunk), frame_bytes):
+                    piece = chunk[offset : offset + frame_bytes]
+                    if len(piece) < frame_bytes:
+                        continue
+                    try:
+                        self._queue.put_nowait(piece)
+                    except queue.Full:
+                        try:
+                            self._queue.get_nowait()
+                            self._queue.put_nowait(piece)
+                        except queue.Empty:
+                            pass
+
+            return _callback
+
+        try:
+            self._stream = sd.RawInputStream(
+                samplerate=open_rate,
+                blocksize=open_block,
+                device=device_idx,
+                channels=CHANNELS,
+                dtype="int16",
+                callback=_make_callback(open_rate),
+            )
+        except Exception as exc:
+            dev_info = sd.query_devices(device_idx, "input")
+            fallback_rate = int(round(float(dev_info.get("default_samplerate", 48000))))
+            if fallback_rate == open_rate:
+                raise
+            logger.info(
+                "16kHz input failed (%s); falling back to device rate %dHz",
+                exc,
+                fallback_rate,
+            )
+            fallback_block = max(1, int(round(fallback_rate * self.frame_ms / 1000)))
+            self._stream = sd.RawInputStream(
+                samplerate=fallback_rate,
+                blocksize=fallback_block,
+                device=device_idx,
+                channels=CHANNELS,
+                dtype="int16",
+                callback=_make_callback(fallback_rate),
+            )
         self._stream.start()
 
     def read_frame(self, timeout: float = 0.1) -> bytes | None:

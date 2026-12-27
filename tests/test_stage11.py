@@ -138,3 +138,55 @@ def test_smoke_ps1_present_and_non_interactive() -> None:
     assert "--version" in smoke
     assert "--no-ui" in smoke
     assert "validate_all_schemas" in smoke
+
+
+def test_tool_schemas_strip_titles_and_anyof_null_for_gemini_compat() -> None:
+    """Tool JSON schemas strip title/$defs and flatten nullable anyOf branches cleanly."""
+    import json
+
+    registry = build_default_registry()
+    for schema in registry.openai_tools():
+        dumped = json.dumps(schema)
+        assert '"$defs"' not in dumped
+        assert '"anyOf"' not in dumped
+
+
+def test_gemini_prefers_non_streaming_for_tools_and_lists_clean_models(monkeypatch: Any) -> None:
+    """Gemini OpenAI-compat endpoint avoids streaming tool drops and strips models/ prefix."""
+    from types import SimpleNamespace
+
+    from minevoice.agent.llm import test_connection_and_list_models
+
+    llm = OpenAICompatibleLLM(
+        Settings(
+            provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            model_name="gemini-2.5-flash",
+        ),
+        KeyringStore(),
+    )
+    assert llm._prefer_non_streaming([{"type": "function"}]) is True
+    assert llm._prefer_non_streaming(None) is False
+
+    class _FakeModelsClient:
+        class models:
+            @staticmethod
+            def list() -> Any:
+                return SimpleNamespace(
+                    data=[
+                        SimpleNamespace(id="models/gemini-2.5-flash"),
+                        SimpleNamespace(id="models/gemini-2.5-pro"),
+                    ]
+                )
+
+    monkeypatch.setattr(
+        "minevoice.agent.llm.build_openai_client",
+        lambda **_kw: _FakeModelsClient(),
+    )
+    ok, models, _msg = test_connection_and_list_models(
+        provider="gemini",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        api_key="AIzaFakeKeyForTest1234567890",
+    )
+    assert ok is True
+    assert models == ["gemini-2.5-flash", "gemini-2.5-pro"]

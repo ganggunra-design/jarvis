@@ -20,14 +20,14 @@ SETTINGS_SCHEMA_VERSION = 1
 KEYRING_SERVICE_NAME = "MineVoice"
 
 SafetyMode = Literal["always_ask", "danger_only", "auto"]
-ProviderId = Literal["openai", "openrouter", "gemini", "ollama", "custom"]
+ProviderId = Literal["openai", "openrouter", "gemini", "gemini_live", "ollama", "custom"]
 TtsEngine = Literal["piper", "edge"]
 SttModelSize = Literal["large-v3-turbo", "small", "medium", "base"]
 
 
 @dataclass(frozen=True, slots=True)
 class ProviderSpec:
-    """Definition of an OpenAI-compatible LLM provider."""
+    """Definition of an LLM or Gemini Live provider."""
 
     id: ProviderId
     label_fa: str
@@ -35,6 +35,7 @@ class ProviderSpec:
     default_model: str
     requires_api_key: bool
     supports_vision: bool
+    recommended_models: tuple[str, ...] = ()
 
 
 PROVIDERS: dict[ProviderId, ProviderSpec] = {
@@ -45,6 +46,7 @@ PROVIDERS: dict[ProviderId, ProviderSpec] = {
         default_model="gpt-4o-mini",
         requires_api_key=True,
         supports_vision=True,
+        recommended_models=("gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "o4-mini"),
     ),
     "openrouter": ProviderSpec(
         id="openrouter",
@@ -53,6 +55,13 @@ PROVIDERS: dict[ProviderId, ProviderSpec] = {
         default_model="google/gemini-2.5-flash",
         requires_api_key=True,
         supports_vision=True,
+        recommended_models=(
+            "google/gemini-2.5-flash",
+            "google/gemini-2.5-pro",
+            "openai/gpt-4o-mini",
+            "anthropic/claude-3.5-sonnet",
+            "meta-llama/llama-3.3-70b-instruct",
+        ),
     ),
     "gemini": ProviderSpec(
         id="gemini",
@@ -61,6 +70,25 @@ PROVIDERS: dict[ProviderId, ProviderSpec] = {
         default_model="gemini-2.5-flash",
         requires_api_key=True,
         supports_vision=True,
+        recommended_models=(
+            "gemini-2.5-flash",
+            "gemini-2.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.5-flash-lite",
+        ),
+    ),
+    "gemini_live": ProviderSpec(
+        id="gemini_live",
+        label_fa="جمینی لایو صوتی (Gemini Live — بدون نیاز به STT/TTS)",
+        default_base_url="https://generativelanguage.googleapis.com",
+        default_model="gemini-4-live",
+        requires_api_key=True,
+        supports_vision=True,
+        recommended_models=(
+            "gemini-4-live",
+            "gemini-live-1",
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+        ),
     ),
     "ollama": ProviderSpec(
         id="ollama",
@@ -69,6 +97,7 @@ PROVIDERS: dict[ProviderId, ProviderSpec] = {
         default_model="qwen2.5:7b",
         requires_api_key=False,
         supports_vision=False,
+        recommended_models=("qwen2.5:7b", "qwen2.5:14b", "llama3.1:8b", "gemma3:12b", "mistral"),
     ),
     "custom": ProviderSpec(
         id="custom",
@@ -77,6 +106,7 @@ PROVIDERS: dict[ProviderId, ProviderSpec] = {
         default_model="local-model",
         requires_api_key=False,
         supports_vision=True,
+        recommended_models=("local-model", "gpt-4o-mini"),
     ),
 }
 
@@ -92,6 +122,7 @@ class Settings(BaseModel):
     base_url: str = PROVIDERS["openai"].default_base_url
     model_name: str = PROVIDERS["openai"].default_model
     vision_model_name: str = ""
+    live_voice_name: str = "Zephyr"
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
 
     # Audio / STT / VAD
@@ -122,6 +153,15 @@ class Settings(BaseModel):
     autostart_windows: bool = False
     check_updates_on_startup: bool = True
     github_repo: str = "minevoice/minevoice"
+
+    def is_live_audio_mode(self) -> bool:
+        """Return True when Gemini Live native audio mode should bypass local STT/TTS."""
+        if self.provider == "gemini_live":
+            return True
+        if self.provider == "gemini":
+            lowered = self.model_name.lower()
+            return "live" in lowered or "native-audio" in lowered
+        return False
 
     def resolved_base_url(self) -> str:
         """Return the configured base URL or the provider's default."""

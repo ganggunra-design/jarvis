@@ -73,13 +73,17 @@ def test_qt_widgets_and_voice_flows_offscreen(
         settings = Settings()
         sdlg = SettingsDialog(settings=settings, keyring_store=kr, paths=isolated_paths, db=db)
         qtbot.addWidget(sdlg)
+        assert sdlg.model_combo.isEditable() is True
+        assert sdlg.model_combo.count() >= 1
 
         wiz = FirstRunWizard(settings=settings, keyring_store=kr, paths=isolated_paths)
         qtbot.addWidget(wiz)
+        assert wiz.model_combo.isEditable() is True
         wiz.process_voice_command("بعدی")  # -> step 1
         wiz.process_voice_command("کوچک بعدی")  # -> step 2 with small STT
         wiz.process_voice_command("گنجی بعدی")  # -> step 3
         wiz.process_voice_command("اولاما بعدی")  # -> step 4 with Ollama
+        assert wiz.model_combo.currentText() == "qwen2.5:7b"
         wiz.process_voice_command("تمام")  # finishes wizard with zero typing
         assert settings.first_run_completed is True
         assert settings.provider == "ollama"

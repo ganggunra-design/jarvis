@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from minevoice.agent.gemini_live import GeminiLiveController
 from minevoice.agent.llm import OpenAICompatibleLLM
 from minevoice.agent.loop import AgentLoop
 from minevoice.audio.capture import AudioCapturer
@@ -228,6 +229,14 @@ class MineVoiceController:
             event_bus=event_bus,
             session_id=self.db.latest_session_id(),
         )
+        self.gemini_live = GeminiLiveController(
+            registry=self.registry,
+            settings=settings,
+            keyring_store=keyring_store,
+            db=self.db,
+            event_bus=event_bus,
+            session_id=self.db.latest_session_id(),
+        )
         self.reminder_mgr = ReminderManager(
             db=self.db,
             event_bus=event_bus,
@@ -290,6 +299,7 @@ class MineVoiceController:
         self._capturer: AudioCapturer | None = None
         self._listen_thread: threading.Thread | None = None
         self._listening = False
+        self._manual_stop_requested = False
         self._wake_detector: WakeWordDetector | None = None
 
         if not settings.first_run_completed and not start_minimized:
@@ -328,6 +338,29 @@ class MineVoiceController:
         self._dictate_next = True
         self.toggle_listening()
 
+    def _reload_runtime_from_settings(self) -> None:
+        """Apply updated settings immediately to STT, TTS, VAD, and LLM backends."""
+        self.stt.model_size = self.settings.stt_model_size
+        self.stt.compute_type = self.settings.stt_compute_type
+        self.stt.idle_unload_seconds = self.settings.stt_idle_unload_seconds
+        self.stt.unload()
+        self.tts = SpeechSynthesizer(
+            engine=self.settings.tts_engine,
+            piper_voice=self.settings.piper_voice,
+            edge_voice=self.settings.edge_voice,
+            speed=self.settings.tts_speed,
+            paths=self.paths,
+        )
+        self.vad = VoiceActivityDetector(
+            aggressiveness=self.settings.vad_aggressiveness,
+            silence_ms=self.settings.vad_silence_ms,
+        )
+        self.llm = OpenAICompatibleLLM(self.settings, self.keyring_store)
+        self.agent_loop.llm = self.llm
+        self.agent_loop.settings = self.settings
+        self.gemini_live.stop_all()
+        self.gemini_live.settings = self.settings
+
     def open_settings(self) -> None:
         """Open the tabbed RTL settings dialog."""
         dlg = SettingsDialog(
@@ -337,7 +370,8 @@ class MineVoiceController:
             db=self.db,
             parent=self.window,
         )
-        dlg.exec()
+        if dlg.exec() == SettingsDialog.DialogCode.Accepted:
+            self._reload_runtime_from_settings()
 
     def open_activity(self) -> None:
         """Show the tool activity and audit log window."""
@@ -357,7 +391,8 @@ class MineVoiceController:
             speak_fn=self._speak_async,
             parent=self.window,
         )
-        wiz.exec()
+        if wiz.exec() == FirstRunWizard.DialogCode.Accepted:
+            self._reload_runtime_from_settings()
 
     def _on_submit_text(self) -> None:
         text = self.window.text_input.text().strip()
@@ -380,6 +415,9 @@ class MineVoiceController:
             self._dictate_next = False
             threading.Thread(target=lambda: type_text(text), daemon=True).start()
             return
+        if self.settings.is_live_audio_mode():
+            self.gemini_live.send_text(text)
+            return
         threading.Thread(target=self._run_agent_turn_bg, args=(text,), daemon=True).start()
 
     def _run_agent_turn_bg(self, text: str) -> None:
@@ -388,6 +426,9 @@ class MineVoiceController:
             self._speak_async(reply)
 
     def _speak_async(self, text: str) -> None:
+        if self.settings.is_live_audio_mode():
+            return
+
         def _run() -> None:
             self.event_bus.emit(EventType.STATE_CHANGED, state="speaking")
             try:
@@ -400,49 +441,87 @@ class MineVoiceController:
         threading.Thread(target=_run, daemon=True).start()
 
     def toggle_listening(self) -> None:
-        """Toggle microphone listening on/off with barge-in TTS interruption."""
+        """Toggle microphone listening on/off (native audio stream for Gemini Live, STT otherwise)."""
+        if self.settings.is_live_audio_mode():
+            if self.tts.is_speaking:
+                self.tts.stop()
+            now_streaming = self.gemini_live.toggle_mic_stream()
+            self.window.talk_btn.setText("توقف صحبت زنده" if now_streaming else "صحبت")
+            return
+
         if self.tts.is_speaking:
             self.tts.stop()
         if self._listening:
+            # Flush and transcribe recorded speech instead of discarding it
+            self._manual_stop_requested = True
             self._listening = False
-            if self._capturer is not None:
-                self._capturer.stop()
+            self.window.talk_btn.setText("صحبت")
             return
 
+        self._manual_stop_requested = False
         self._listening = True
+        self.window.talk_btn.setText("توقف ضبط")
         self.event_bus.emit(EventType.STATE_CHANGED, state="listening")
         self._listen_thread = threading.Thread(target=self._listen_worker, daemon=True)
         self._listen_thread.start()
 
     def _listen_worker(self) -> None:
+        from minevoice.audio.capture import SAMPLE_RATE, compute_rms_level
+
         capturer = AudioCapturer(
             device_name=self.settings.input_device,
             on_level=lambda lvl: self.event_bus.emit(EventType.AUDIO_LEVEL, level=lvl),
         )
         self._capturer = capturer
         self.vad.reset()
+        raw_frames: list[bytes] = []
+        dispatched = False
         try:
             capturer.start()
             while self._listening:
-                frame = capturer.read_frame(timeout=0.15)
+                frame = capturer.read_frame(timeout=0.1)
                 if frame is None:
                     continue
+                raw_frames.append(frame)
                 res = self.vad.feed_frame(frame)
                 if res.speech_started and self.tts.is_speaking:
                     self.tts.stop()
                 if res.speech_ended and res.segment_pcm:
                     self._listening = False
+                    dispatched = True
                     self._transcribe_and_dispatch(res.segment_pcm)
                     break
+
+            if not dispatched and self._manual_stop_requested:
+                flushed = self.vad.flush()
+                if flushed:
+                    self._transcribe_and_dispatch(flushed)
+                elif raw_frames:
+                    combined = b"".join(raw_frames)
+                    min_bytes = int(SAMPLE_RATE * 0.25) * 2
+                    if len(combined) >= min_bytes and compute_rms_level(combined) > 0.002:
+                        self._transcribe_and_dispatch(combined)
         except Exception as exc:
-            logger.warning("Microphone capture unavailable: %s", exc)
-            self.event_bus.emit(EventType.ERROR, message=f"دسترسی به میکروفون ناموفق بود: {exc}")
+            logger.warning("Microphone capture/STT error: %s", exc)
+            self.event_bus.emit(
+                EventType.ERROR,
+                message=f"خطا در ضبط یا تبدیل گفتار: {exc}",
+            )
         finally:
             capturer.stop()
             self._listening = False
+            self._manual_stop_requested = False
             self.event_bus.emit(EventType.STATE_CHANGED, state="idle")
 
     def _transcribe_and_dispatch(self, pcm: bytes) -> None:
+        if not self.stt.is_loaded():
+            self.event_bus.emit(
+                EventType.STT_PARTIAL,
+                text="در حال بارگذاری مدل گفتار (بار اول ممکن است دانلود شود)…",
+            )
+        else:
+            self.event_bus.emit(EventType.STT_PARTIAL, text="در حال تبدیل گفتار به متن…")
+
         final_text = ""
         for chunk in self.stt.transcribe_stream(pcm):
             if chunk.is_final:
@@ -452,15 +531,23 @@ class MineVoiceController:
                 self.event_bus.emit(EventType.STT_PARTIAL, text=chunk.text)
         if final_text:
             self.submit_user_text(final_text)
+        else:
+            self.event_bus.emit(
+                EventType.ERROR,
+                message="صدای واضحی تشخیص داده نشد؛ دوباره تلاش کنید.",
+            )
 
     def stop_active_work(self) -> None:
         """Stop TTS playback, listening, agent loop, and computer-use immediately."""
         self._listening = False
+        self._manual_stop_requested = False
         if self._capturer is not None:
             self._capturer.stop()
         self.tts.stop()
         self.agent_loop.cancel()
+        self.gemini_live.stop_all()
         trigger_emergency_stop()
+        self.window.talk_btn.setText("صحبت")
         self.window.set_state("idle")
 
     def _confirm_via_dialog(self, req: ConfirmationRequest) -> bool:
@@ -498,7 +585,10 @@ class MineVoiceController:
         etype = event.type
         data = event.data
         if etype == EventType.STATE_CHANGED:
-            self.window.set_state(str(data.get("state", "idle")))
+            state = str(data.get("state", "idle"))
+            self.window.set_state(state)
+            if state == "idle":
+                self.window.talk_btn.setText("صحبت")
         elif etype == EventType.AUDIO_LEVEL:
             self.window.orb.set_audio_level(float(data.get("level", 0.0)))
         elif etype == EventType.STT_PARTIAL:
@@ -513,6 +603,10 @@ class MineVoiceController:
             self.window.transcript.finalize_assistant_message(str(data.get("text", "")))
         elif etype == EventType.TOOL_START:
             self.window.transcript.add_message("tool", f"در حال اجرا: {data.get('name', '')}")
+        elif etype == EventType.ERROR:
+            self.window.partial_label.setText("")
+            err_text = str(data.get("message", "خطای نامشخص"))
+            self.window.transcript.add_message("tool", f"خطا: {err_text}")
         elif etype == EventType.COMPUTER_USE_STEP and self.activity_window is not None:
             self.activity_window.append_live_step(
                 str(data.get("action", "")),

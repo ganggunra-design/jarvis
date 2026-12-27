@@ -45,6 +45,40 @@ class ToolResult:
     error: str | None = None
 
 
+def _sanitize_json_schema(node: Any, defs: dict[str, Any] | None = None) -> Any:
+    """Simplify Pydantic v2 JSON schema for broad OpenAI/Gemini/OpenRouter compatibility."""
+    if isinstance(node, list):
+        return [_sanitize_json_schema(item, defs) for item in node]
+    if not isinstance(node, dict):
+        return node
+
+    local_defs = defs if defs is not None else node.get("$defs", {})
+    if "$ref" in node and isinstance(local_defs, dict):
+        ref_name = str(node["$ref"]).rsplit("/", 1)[-1]
+        if ref_name in local_defs:
+            return _sanitize_json_schema(dict(local_defs[ref_name]), local_defs)
+
+    if "anyOf" in node and isinstance(node["anyOf"], list):
+        non_null = [
+            branch
+            for branch in node["anyOf"]
+            if not (isinstance(branch, dict) and branch.get("type") == "null")
+        ]
+        if len(non_null) == 1:
+            merged = _sanitize_json_schema(dict(non_null[0]), local_defs)
+            for keep_key in ("description", "default"):
+                if keep_key in node and keep_key not in merged:
+                    merged[keep_key] = node[keep_key]
+            return merged
+
+    cleaned: dict[str, Any] = {}
+    for key, val in node.items():
+        if key in ("title", "$defs"):
+            continue
+        cleaned[key] = _sanitize_json_schema(val, local_defs)
+    return cleaned
+
+
 @dataclass(slots=True)
 class ToolSpec:
     """Registered tool metadata, Pydantic argument schema, and callable handler."""
@@ -61,8 +95,11 @@ class ToolSpec:
 
     def openai_schema(self) -> dict[str, Any]:
         """Export OpenAI-compatible function calling schema."""
-        raw_schema = self.args_model.model_json_schema()
-        raw_schema.pop("title", None)
+        raw_schema = _sanitize_json_schema(self.args_model.model_json_schema())
+        if not isinstance(raw_schema, dict):
+            raw_schema = {"type": "object", "properties": {}}
+        raw_schema.setdefault("type", "object")
+        raw_schema.setdefault("properties", {})
         description = self.description_en
         if self.description_fa:
             description = f"{self.description_en} ({self.description_fa})"

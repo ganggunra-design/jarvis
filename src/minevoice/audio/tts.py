@@ -20,6 +20,33 @@ from minevoice.paths import AppPaths, get_paths
 
 logger = logging.getLogger("minevoice.audio.tts")
 
+_EDGE_LOOP_LOCK = threading.Lock()
+_EDGE_LOOP: asyncio.AbstractEventLoop | None = None
+_EDGE_THREAD: threading.Thread | None = None
+
+
+def _run_on_edge_loop(coro: Any) -> Any:
+    global _EDGE_LOOP, _EDGE_THREAD
+    with _EDGE_LOOP_LOCK:
+        if _EDGE_LOOP is None or _EDGE_LOOP.is_closed():
+            ready = threading.Event()
+
+            def _worker() -> None:
+                global _EDGE_LOOP
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                _EDGE_LOOP = loop
+                ready.set()
+                loop.run_forever()
+
+            _EDGE_THREAD = threading.Thread(target=_worker, daemon=True, name="MineVoiceEdgeTTS")
+            _EDGE_THREAD.start()
+            ready.wait(timeout=3.0)
+        assert _EDGE_LOOP is not None
+        fut = asyncio.run_coroutine_threadsafe(coro, _EDGE_LOOP)
+    return fut.result(timeout=20.0)
+
+
 PIPER_VOICES: dict[str, tuple[str, str]] = {
     "fa_IR-amir-medium": (
         "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium/fa_IR-amir-medium.onnx",
@@ -125,6 +152,15 @@ class SpeechSynthesizer:
 
             sd.stop()
 
+    def prewarm(self) -> None:
+        """Load Piper ONNX voice into RAM early if present locally (no unexpected download)."""
+        if self.engine != "piper":
+            return
+        voice_path = self.paths.voices_dir / f"{self.piper_voice}.onnx"
+        if voice_path.exists():
+            with contextlib.suppress(Exception):
+                self._get_piper()
+
     def _get_piper(self) -> Any:
         with self._lock:
             if self._piper_instance is not None and self._loaded_voice_id == self.piper_voice:
@@ -182,37 +218,78 @@ class SpeechSynthesizer:
                 chunks.extend(msg["data"])
         return bytes(chunks)
 
-    def _speak_edge_sentence(self, sentence: str) -> None:
-        import av
+    def _synthesize_to_pcm(self, sentence: str) -> tuple[int, bytes]:
+        if self.engine == "edge":
+            import av
 
-        mp3_bytes = asyncio.run(self._synthesize_edge_mp3(sentence))
-        if self._stop_event.is_set() or not mp3_bytes:
-            return
-        container = av.open(io.BytesIO(mp3_bytes))
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
-        pcm = bytearray()
-        for frame in container.decode(audio=0):
+            mp3_bytes = _run_on_edge_loop(self._synthesize_edge_mp3(sentence))
+            if self._stop_event.is_set() or not mp3_bytes:
+                return 24000, b""
+            container = av.open(io.BytesIO(mp3_bytes))
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=24000)
+            pcm = bytearray()
+            for frame in container.decode(audio=0):
+                if self._stop_event.is_set():
+                    return 24000, b""
+                for out_frame in resampler.resample(frame):
+                    pcm.extend(out_frame.to_ndarray().tobytes())
+            return 24000, bytes(pcm)
+        return self.synthesize_sentence_pcm(sentence)
+
+    def _play_pcm_on_stream(self, stream: Any, sample_rate: int, pcm16_bytes: bytes) -> None:
+        samples = np.frombuffer(pcm16_bytes, dtype=np.int16)
+        chunk_size = max(1, sample_rate // 15)  # ~66ms chunks for responsive barge-in
+        for offset in range(0, len(samples), chunk_size):
             if self._stop_event.is_set():
-                return
-            for out_frame in resampler.resample(frame):
-                pcm.extend(out_frame.to_ndarray().tobytes())
-        self._play_pcm(24000, bytes(pcm))
+                break
+            stream.write(samples[offset : offset + chunk_size])
 
     def speak(self, text: str) -> None:
-        """Speak text sentence-by-sentence, honoring stop()/barge-in immediately."""
+        """Speak text sentence-by-sentence with pre-synthesized lookahead and shared audio stream."""
+        import concurrent.futures
+
         sentences = split_sentences(text)
         if not sentences:
             return
         self._stop_event.clear()
         self._is_speaking = True
+        custom_play = "_play_pcm" in getattr(self, "__dict__", {}) or (
+            type(self)._play_pcm is not SpeechSynthesizer._play_pcm
+        )
+        shared_stream: Any = None
+        shared_rate: int | None = None
         try:
-            for sentence in sentences:
-                if self._stop_event.is_set():
-                    break
-                if self.engine == "edge":
-                    self._speak_edge_sentence(sentence)
-                else:
-                    rate, pcm = self.synthesize_sentence_pcm(sentence)
-                    self._play_pcm(rate, pcm)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                next_future = pool.submit(self._synthesize_to_pcm, sentences[0])
+                for idx in range(len(sentences)):
+                    if self._stop_event.is_set():
+                        break
+                    rate, pcm = next_future.result()
+                    if idx + 1 < len(sentences) and not self._stop_event.is_set():
+                        next_future = pool.submit(self._synthesize_to_pcm, sentences[idx + 1])
+                    if self._stop_event.is_set():
+                        break
+                    if not pcm:
+                        continue
+                    if custom_play:
+                        self._play_pcm(rate, pcm)
+                    else:
+                        import sounddevice as sd
+
+                        if shared_stream is None or shared_rate != rate:
+                            if shared_stream is not None:
+                                with contextlib.suppress(Exception):
+                                    shared_stream.stop()
+                                    shared_stream.close()
+                            shared_rate = rate
+                            shared_stream = sd.OutputStream(
+                                samplerate=rate, channels=1, dtype="int16"
+                            )
+                            shared_stream.start()
+                        self._play_pcm_on_stream(shared_stream, rate, pcm)
         finally:
+            if shared_stream is not None:
+                with contextlib.suppress(Exception):
+                    shared_stream.stop()
+                    shared_stream.close()
             self._is_speaking = False

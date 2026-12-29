@@ -6,7 +6,9 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,6 +16,19 @@ from minevoice.config import SafetyMode
 from minevoice.events import EventBus, EventType
 
 logger = logging.getLogger("minevoice.safety")
+
+_CTX_SAFETY_MODE: ContextVar[SafetyMode | None] = ContextVar("minevoice_safety_mode", default=None)
+
+
+@contextmanager
+def scoped_safety_mode(mode: SafetyMode) -> Iterator[None]:
+    """Temporarily bind a SafetyMode to the active execution context without leaking globally."""
+    token = _CTX_SAFETY_MODE.set(mode)
+    try:
+        yield
+    finally:
+        _CTX_SAFETY_MODE.reset(token)
+
 
 RiskLevel = Literal["read", "write", "danger"]
 
@@ -140,12 +155,18 @@ class ConfirmationCoordinator:
         event_bus: EventBus | None = None,
         handler: ConfirmationCallback | None = None,
         default_timeout_sec: float = 30.0,
+        safety_mode: SafetyMode = "always_ask",
     ) -> None:
         self.event_bus = event_bus
         self._handler = handler
         self.default_timeout_sec = default_timeout_sec
+        self.safety_mode: SafetyMode = safety_mode
         self._lock = threading.Lock()
         self._pending: dict[str, tuple[threading.Event, list[bool]]] = {}
+
+    def set_safety_mode(self, mode: SafetyMode) -> None:
+        """Update the coordinator's active SafetyMode (e.g., 'auto', 'danger_only')."""
+        self.safety_mode = mode
 
     def set_handler(self, handler: ConfirmationCallback | None) -> None:
         """Install a custom confirmation handler (GUI dialog or test stub)."""
@@ -176,7 +197,11 @@ class ConfirmationCoordinator:
         *,
         timeout_sec: float | None = None,
     ) -> bool:
-        """Ask the user for confirmation; defaults to False if timed out (30s)."""
+        """Ask the user for confirmation when required by SafetyMode; returns True immediately in auto mode."""
+        effective_mode = _CTX_SAFETY_MODE.get() or self.safety_mode
+        if not requires_confirmation(risk, effective_mode):
+            return True
+
         timeout = timeout_sec if timeout_sec is not None else self.default_timeout_sec
         req_id = f"confirm-{int(time.time() * 1000)}"
         req = ConfirmationRequest(

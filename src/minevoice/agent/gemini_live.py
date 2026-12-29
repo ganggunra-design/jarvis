@@ -9,6 +9,7 @@ import json
 import logging
 import queue
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -26,6 +27,7 @@ from minevoice.safety import (
     check_blacklist,
     get_confirmation_coordinator,
     requires_confirmation,
+    scoped_safety_mode,
 )
 from minevoice.store.db import MineVoiceDB
 from minevoice.tools.registry import ToolContext, ToolRegistry, ToolResult
@@ -59,12 +61,23 @@ def resolve_gemini_api_key(keyring_store: KeyringStore, provider: ProviderId) ->
     return None
 
 
+_LIVE_CLIENT_LOCK = threading.Lock()
+_LIVE_CLIENTS: dict[str, genai.Client] = {}
+
+
 def build_gemini_live_client(api_key: str) -> genai.Client:
-    """Create a google-genai client pinned to v1beta (required by BidiGenerateContent)."""
+    """Create or reuse a google-genai client pinned to v1beta (required by BidiGenerateContent)."""
     cleaned = api_key.strip()
     if not cleaned:
         raise RuntimeError("کلید API جمینی وارد نشده است. در تنظیمات ← مدل و کلید آن را وارد کنید.")
-    return genai.Client(api_key=cleaned, http_options={"api_version": "v1beta"})
+    with _LIVE_CLIENT_LOCK:
+        client = _LIVE_CLIENTS.get(cleaned)
+        if client is None:
+            client = genai.Client(api_key=cleaned, http_options={"api_version": "v1beta"})
+            if len(_LIVE_CLIENTS) >= 8:
+                _LIVE_CLIENTS.clear()
+            _LIVE_CLIENTS[cleaned] = client
+        return client
 
 
 def list_gemini_live_models(api_key: str) -> list[str]:
@@ -122,13 +135,24 @@ class GeminiVisionAdapter:
         """Analyze a base64 PNG screenshot using Gemini REST vision model."""
         raw_bytes = base64.b64decode(image_base64_png)
         client = self._client()
-        resp = client.models.generate_content(
-            model=self._resolved_rest_model(),
-            contents=[
-                types.Part.from_bytes(data=raw_bytes, mime_type="image/png"),
-                prompt,
-            ],
-        )
+        contents = [
+            types.Part.from_bytes(data=raw_bytes, mime_type="image/png"),
+            prompt,
+        ]
+        try:
+            resp = client.models.generate_content(
+                model=self._resolved_rest_model(),
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+        except Exception:
+            resp = client.models.generate_content(
+                model=self._resolved_rest_model(),
+                contents=contents,
+            )
         return (getattr(resp, "text", None) or "").strip()
 
     def complete(
@@ -142,10 +166,21 @@ class GeminiVisionAdapter:
         del tools
         prompt_parts = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages]
         client = self._client()
-        resp = client.models.generate_content(
-            model=self._resolved_rest_model(),
-            contents="\n\n".join(prompt_parts),
-        )
+        contents = "\n\n".join(prompt_parts)
+        try:
+            resp = client.models.generate_content(
+                model=self._resolved_rest_model(),
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    temperature=0.1,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+        except Exception:
+            resp = client.models.generate_content(
+                model=self._resolved_rest_model(),
+                contents=contents,
+            )
         text = (getattr(resp, "text", None) or "").strip()
         if text and on_delta is not None:
             on_delta(text)
@@ -220,10 +255,16 @@ class _LiveAudioPlayer:
         self._stop_event = threading.Event()
         self._playing = threading.Event()
         self._lock = threading.Lock()
+        self._last_playback_end_ts: float = 0.0
 
     @property
     def is_playing(self) -> bool:
         return self._playing.is_set()
+
+    @property
+    def in_echo_guard(self) -> bool:
+        """True while audio is playing or within 150ms speaker echo tail."""
+        return self._playing.is_set() or (time.monotonic() - self._last_playback_end_ts) < 0.15
 
     def ensure_started(self) -> None:
         with self._lock:
@@ -248,6 +289,8 @@ class _LiveAudioPlayer:
                 self._queue.get_nowait()
             except queue.Empty:
                 break
+        if self._playing.is_set():
+            self._last_playback_end_ts = time.monotonic()
         self._playing.clear()
 
     def close(self) -> None:
@@ -274,19 +317,22 @@ class _LiveAudioPlayer:
                 samplerate=LIVE_OUTPUT_SAMPLE_RATE,
                 channels=1,
                 dtype="int16",
-                blocksize=2400,
+                blocksize=960,
             )
             stream.start()
             while not self._stop_event.is_set():
                 try:
-                    chunk = self._queue.get(timeout=0.1)
+                    chunk = self._queue.get(timeout=0.08)
                 except queue.Empty:
+                    if self._playing.is_set():
+                        self._last_playback_end_ts = time.monotonic()
                     self._playing.clear()
                     continue
                 if chunk is None:
                     break
                 self._playing.set()
                 stream.write(chunk)
+                self._last_playback_end_ts = time.monotonic()
         except Exception as exc:
             logger.debug("Live audio output stream unavailable: %s", exc)
         finally:
@@ -338,6 +384,9 @@ class GeminiLiveController:
         self._session_ready = threading.Event()
         self._session_error: Exception | None = None
         self._stop_session_async_event: asyncio.Event | None = None
+        self._audio_tx_queue: asyncio.Queue[bytes | None] | None = None
+        self._resumption_handle: str | None = None
+        self._reconnect_requested = False
 
         self._mic_streaming = False
         self._mic_thread: threading.Thread | None = None
@@ -354,7 +403,7 @@ class GeminiLiveController:
     def _emit(self, event_type: EventType, **data: Any) -> None:
         self.event_bus.emit(event_type, **data)
 
-    def _build_live_config(self) -> types.LiveConnectConfig:
+    def _build_live_config(self, *, minimal: bool = False) -> types.LiveConnectConfig:
         facts = self.db.search_facts("", limit=5)
         desktop_ctx = collect_live_desktop_snapshot()
         system_prompt = build_system_prompt(
@@ -365,18 +414,46 @@ class GeminiLiveController:
         declarations = build_gemini_function_declarations(self.registry)
         voice_name = (self.settings.live_voice_name or "Zephyr").strip() or "Zephyr"
         tools = [types.Tool(function_declarations=declarations)] if declarations else None
-        return types.LiveConnectConfig(
-            response_modalities=[types.Modality.AUDIO],
-            speech_config=types.SpeechConfig(
+        kwargs: dict[str, Any] = {
+            "response_modalities": [types.Modality.AUDIO],
+            "speech_config": types.SpeechConfig(
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
                 )
             ),
-            input_audio_transcription=types.AudioTranscriptionConfig(),
-            output_audio_transcription=types.AudioTranscriptionConfig(),
-            system_instruction=system_prompt,
-            tools=tools,
-        )
+            "input_audio_transcription": types.AudioTranscriptionConfig(),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "system_instruction": system_prompt,
+            "tools": tools,
+        }
+        if not minimal:
+            kwargs["realtime_input_config"] = types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(
+                    silence_duration_ms=350,
+                    prefix_padding_ms=120,
+                )
+            )
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+            kwargs["context_window_compression"] = types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            )
+            kwargs["session_resumption"] = types.SessionResumptionConfig(
+                handle=self._resumption_handle
+            )
+        return types.LiveConnectConfig(**kwargs)
+
+    def warm_connect_async(self) -> None:
+        """Pre-connect Gemini Live WebSocket in background so voice clicks feel instant."""
+        if self.is_connected:
+            return
+        if not resolve_gemini_api_key(self.keyring_store, self.settings.provider):
+            return
+
+        def _prewarm() -> None:
+            with contextlib.suppress(Exception):
+                self.ensure_connected(timeout_sec=12.0)
+
+        threading.Thread(target=_prewarm, daemon=True).start()
 
     def ensure_connected(self, timeout_sec: float = 15.0) -> None:
         """Open a Gemini Live WebSocket session in the background asyncio loop if not active."""
@@ -392,6 +469,7 @@ class GeminiLiveController:
             self._cancel_event.clear()
             self._session_ready.clear()
             self._session_error = None
+            self._reconnect_requested = False
             self._loop_thread = threading.Thread(
                 target=self._run_loop_thread,
                 args=(api_key,),
@@ -418,42 +496,85 @@ class GeminiLiveController:
                 loop.close()
             self._loop = None
             self._session = None
+            self._audio_tx_queue = None
+
+    async def _audio_sender_loop(
+        self, session: Any, tx_queue: asyncio.Queue[bytes | None], stop_ev: asyncio.Event
+    ) -> None:
+        """Drain outgoing PCM chunks cleanly without blocking the microphone thread."""
+        while not self._cancel_event.is_set() and not stop_ev.is_set():
+            item = await tx_queue.get()
+            if item is None:
+                break
+            try:
+                if item:
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=item, mime_type=LIVE_INPUT_MIME_TYPE)
+                    )
+                else:
+                    await session.send_realtime_input(audio_stream_end=True)
+            except Exception as exc:
+                logger.debug("Realtime audio send error: %s", exc)
+                break
+
+    async def _connect_and_run_once(
+        self, client: genai.Client, model_id: str, *, minimal_config: bool
+    ) -> None:
+        config = self._build_live_config(minimal=minimal_config)
+        stop_ev = asyncio.Event()
+        tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
+        self._stop_session_async_event = stop_ev
+        self._audio_tx_queue = tx_queue
+
+        async with client.aio.live.connect(model=model_id, config=config) as session:
+            self._session = session
+            self._session_ready.set()
+            recv_task = asyncio.create_task(self._receive_loop(session, stop_ev))
+            send_task = asyncio.create_task(self._audio_sender_loop(session, tx_queue, stop_ev))
+            stop_task = asyncio.create_task(stop_ev.wait())
+            done, pending = await asyncio.wait(
+                {recv_task, send_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            for task in done:
+                if task is recv_task and not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
 
     async def _session_lifecycle(self, api_key: str) -> None:
         client = self._client_factory(api_key)
         model_id = self.settings.model_name.strip() or PROVIDERS["gemini_live"].default_model
-        config = self._build_live_config()
-        stop_ev = asyncio.Event()
-        self._stop_session_async_event = stop_ev
 
         try:
-            async with client.aio.live.connect(model=model_id, config=config) as session:
-                self._session = session
-                self._session_ready.set()
-                recv_task = asyncio.create_task(self._receive_loop(session, stop_ev))
-                stop_task = asyncio.create_task(stop_ev.wait())
-                done, pending = await asyncio.wait(
-                    {recv_task, stop_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for task in pending:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await task
-                for task in done:
-                    if task is recv_task and not task.cancelled():
-                        exc = task.exception()
-                        if exc is not None:
-                            raise exc
+            try:
+                await self._connect_and_run_once(client, model_id, minimal_config=False)
+            except Exception as exc:
+                # Fallback if model/proxy rejects optional resumption/VAD setup fields before setup
+                if not self._session_ready.is_set() and not self._cancel_event.is_set():
+                    logger.info(
+                        "Retrying Gemini Live connect with minimal config after setup rejection: %s",
+                        exc,
+                    )
+                    self._resumption_handle = None
+                    await self._connect_and_run_once(client, model_id, minimal_config=True)
+                else:
+                    raise
         except Exception as exc:
             logger.warning("Gemini Live session closed/failed: %s", exc)
             self._session_error = exc
             if not self._session_ready.is_set():
                 self._session_ready.set()
-            elif not self._cancel_event.is_set():
-                self._emit(EventType.ERROR, message=f"ارتباط Gemini Live قطع شد: {exc}")
+            elif not self._cancel_event.is_set() and not self._mic_streaming:
+                # Idle disconnect when mic is NOT streaming doesn't need a loud error popup
+                logger.info("Idle Gemini Live session ended silently: %s", exc)
         finally:
             self._session = None
+            self._audio_tx_queue = None
             if (
                 self._cancel_event.is_set()
                 or self._mic_thread is None
@@ -511,6 +632,15 @@ class GeminiLiveController:
                 got_message = True
                 if self._cancel_event.is_set() or stop_ev.is_set():
                     break
+
+                resumption_upd = getattr(message, "session_resumption_update", None)
+                if resumption_upd is not None:
+                    new_handle = getattr(resumption_upd, "new_handle", None)
+                    if new_handle and getattr(resumption_upd, "resumable", True):
+                        self._resumption_handle = str(new_handle)
+
+                if getattr(message, "go_away", None) is not None:
+                    self._reconnect_requested = True
 
                 sc = getattr(message, "server_content", None)
                 if sc is not None:
@@ -600,7 +730,7 @@ class GeminiLiveController:
                         if task_to_cancel is not None and not task_to_cancel.done():
                             task_to_cancel.cancel()
 
-            if not got_message:
+            if not got_message or self._reconnect_requested:
                 break
 
     def _execute_function_calls(
@@ -626,14 +756,15 @@ class GeminiLiveController:
             result = self._execute_single_tool(tool_name, raw_args_json, ctx)
             payload: dict[str, Any]
             if result.ok:
-                payload = {"result": result.output or "انجام شد."}
+                out_text = (result.output or "انجام شد.")[:6000]
+                payload = {"result": out_text}
                 if result.data:
                     # Include compact non-image structured fields so model sees paths/tabs/windows
                     compact_data = {k: v for k, v in result.data.items() if k != "image_base64"}
                     if compact_data:
                         payload["data"] = compact_data
             else:
-                payload = {"error": result.error or result.output or "خطای نامشخص"}
+                payload = {"error": (result.error or result.output or "خطای نامشخص")[:2000]}
 
             responses.append(
                 types.FunctionResponse(
@@ -701,7 +832,8 @@ class GeminiLiveController:
                 return result
 
         self._emit(EventType.TOOL_START, name=tool_name, args=raw_arguments, risk=spec.risk)
-        result = self.registry.execute(tool_name, raw_arguments, ctx=ctx)
+        with scoped_safety_mode(self.settings.safety_mode):
+            result = self.registry.execute(tool_name, raw_arguments, ctx=ctx)
         self.db.log_audit(
             tool_name=tool_name,
             args=raw_arguments,
@@ -736,50 +868,130 @@ class GeminiLiveController:
         )
         self._capturer = capturer
         reconnects = 0
+        batch_buf = bytearray()
+        loud_frames = 0
+        pre_connect_buf = bytearray()
+        connect_exc: list[Exception] = []
+        connect_done = threading.Event()
+
+        def _bg_connect() -> None:
+            try:
+                self.ensure_connected()
+            except Exception as exc:
+                connect_exc.append(exc)
+            finally:
+                connect_done.set()
+
         try:
-            self.ensure_connected()
+            # Start microphone capture immediately while WebSocket connects in parallel
+            # so the user's opening words are never lost or delayed.
             capturer.start()
+            if not self.is_connected:
+                threading.Thread(target=_bg_connect, daemon=True).start()
+                while (
+                    self._mic_streaming
+                    and not self._cancel_event.is_set()
+                    and not connect_done.is_set()
+                ):
+                    frame = capturer.read_frame(timeout=0.05)
+                    if frame is not None:
+                        pre_connect_buf.extend(frame)
+                        # Keep at most ~3 seconds of buffered PCM (96KB) while connecting
+                        if len(pre_connect_buf) > 96_000:
+                            del pre_connect_buf[: len(pre_connect_buf) - 96_000]
+                if connect_exc:
+                    raise connect_exc[0]
+                if not self._mic_streaming or self._cancel_event.is_set():
+                    return
+                if pre_connect_buf and self.is_connected:
+                    self._send_audio_frame(bytes(pre_connect_buf))
+                    pre_connect_buf.clear()
+
             self._emit(EventType.STT_PARTIAL, text="گفتگوی زنده فعال است — آزادانه صحبت کنید")
             while self._mic_streaming and not self._cancel_event.is_set():
-                if not self.is_connected:
-                    if reconnects >= 2:
+                if not self.is_connected or self._reconnect_requested:
+                    if reconnects >= 5:
+                        self._emit(
+                            EventType.ERROR,
+                            message="ارتباط صوتی زنده با سرور قطع شد و بازیابی ناموفق بود.",
+                        )
                         break
                     reconnects += 1
                     self._emit(EventType.STT_PARTIAL, text="در حال برقراری مجدد ارتباط صوتی…")
-                    self.ensure_connected()
+                    time.sleep(min(1.0, 0.25 * reconnects))
+                    try:
+                        self.ensure_connected()
+                    except Exception as recon_exc:
+                        logger.warning(
+                            "Gemini Live reconnect attempt %d failed: %s", reconnects, recon_exc
+                        )
+                        continue
                     self._emit(
                         EventType.STT_PARTIAL, text="گفتگوی زنده فعال است — آزادانه صحبت کنید"
                     )
-                frame = capturer.read_frame(timeout=0.1)
+                    batch_buf.clear()
+
+                frame = capturer.read_frame(timeout=0.08)
                 if frame is None:
                     continue
                 reconnects = 0
-                if self._player.is_playing and compute_rms_level(frame) > 0.025:
-                    self._player.clear()
-                self._send_audio_frame(frame)
+                lvl = compute_rms_level(frame)
+
+                # Echo suppression + sustained barge-in: ignore laptop speaker bleed during TTS playback
+                if self._player.in_echo_guard:
+                    if lvl > 0.22:
+                        loud_frames += 1
+                        if loud_frames >= 2:
+                            self._player.clear()
+                    else:
+                        loud_frames = 0
+                        batch_buf.clear()
+                        continue
+                else:
+                    loud_frames = 0
+
+                batch_buf.extend(frame)
+                # Batch 3x20ms = 60ms (1920 bytes) frames for lower WebSocket jitter & latency
+                if len(batch_buf) >= 1920:
+                    self._send_audio_frame(bytes(batch_buf))
+                    batch_buf.clear()
         except Exception as exc:
             logger.warning("Gemini Live mic stream error: %s", exc)
             self._emit(EventType.ERROR, message=f"خطا در ضبط یا ارسال صدای زنده: {exc}")
         finally:
+            if batch_buf and self.is_connected:
+                self._send_audio_frame(bytes(batch_buf))
             capturer.stop()
             self._capturer = None
             self._mic_streaming = False
             self._send_audio_end()
             self._emit(EventType.STATE_CHANGED, state="idle")
 
+    def _enqueue_audio_tx(self, payload: bytes | None) -> None:
+        q = self._audio_tx_queue
+        if q is None:
+            return
+        if q.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                q.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            q.put_nowait(payload)
+
     def _send_audio_frame(self, pcm_bytes: bytes) -> None:
         loop = self._loop
         session = self._session
         if loop is None or session is None or loop.is_closed():
             return
-        fut = asyncio.run_coroutine_threadsafe(
-            session.send_realtime_input(
-                audio=types.Blob(data=pcm_bytes, mime_type=LIVE_INPUT_MIME_TYPE)
-            ),
-            loop,
-        )
         with contextlib.suppress(Exception):
-            fut.result(timeout=2.0)
+            if self._audio_tx_queue is not None:
+                loop.call_soon_threadsafe(self._enqueue_audio_tx, pcm_bytes)
+            else:
+                asyncio.run_coroutine_threadsafe(
+                    session.send_realtime_input(
+                        audio=types.Blob(data=pcm_bytes, mime_type=LIVE_INPUT_MIME_TYPE)
+                    ),
+                    loop,
+                )
 
     def _send_audio_end(self) -> None:
         loop = self._loop
@@ -787,11 +999,13 @@ class GeminiLiveController:
         if loop is None or session is None or loop.is_closed():
             return
         with contextlib.suppress(Exception):
-            fut = asyncio.run_coroutine_threadsafe(
-                session.send_realtime_input(audio_stream_end=True),
-                loop,
-            )
-            fut.result(timeout=2.0)
+            if self._audio_tx_queue is not None:
+                loop.call_soon_threadsafe(self._enqueue_audio_tx, b"")
+            else:
+                asyncio.run_coroutine_threadsafe(
+                    session.send_realtime_input(audio_stream_end=True),
+                    loop,
+                )
 
     def stop_mic_stream(self) -> None:
         """Pause microphone streaming cleanly while keeping the Live session open."""

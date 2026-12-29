@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from minevoice.agent.fast_path import execute_fast_local_command
 from minevoice.agent.gemini_live import GeminiLiveController
 from minevoice.agent.llm import OpenAICompatibleLLM
 from minevoice.agent.loop import AgentLoop
@@ -408,7 +409,9 @@ class MineVoiceController:
         self._bridge.ask_dialog_requested.connect(self._show_ask_dialog_on_ui)
         self.event_bus.subscribe(self._bridge.event_received.emit)
 
-        get_confirmation_coordinator().set_handler(self._confirm_via_dialog)
+        coord = get_confirmation_coordinator()
+        coord.set_safety_mode(settings.safety_mode)
+        coord.set_handler(self._confirm_via_dialog)
         get_ask_coordinator().set_handler(self._ask_via_ui)
 
         # Wire floating Orb dock & drawer controls cleanly to the single unified hub
@@ -476,6 +479,29 @@ class MineVoiceController:
 
         if settings.check_updates_on_startup:
             threading.Thread(target=self._check_updates_bg, daemon=True).start()
+
+        QTimer.singleShot(350, self._prewarm_runtime_async)
+
+    def _prewarm_runtime_async(self) -> None:
+        """Silently warm up Gemini Live, Piper TTS, local STT, and CPU baseline in background."""
+
+        def _warm() -> None:
+            with contextlib.suppress(Exception):
+                import psutil
+
+                psutil.cpu_percent(interval=None)
+            with contextlib.suppress(Exception):
+                self.tts.prewarm()
+            if self.settings.is_live_audio_mode():
+                with contextlib.suppress(Exception):
+                    self.gemini_live.warm_connect_async()
+            elif self.settings.stt_mode == "local":
+                local_dir = self.paths.models_dir / f"faster-whisper-{self.settings.stt_model_size}"
+                if (local_dir / "model.bin").exists():
+                    with contextlib.suppress(Exception):
+                        self.stt.ensure_loaded()
+
+        threading.Thread(target=_warm, daemon=True, name="MineVoicePrewarm").start()
 
     def _show_orb_context_menu(self, pos: QPoint) -> None:
         menu = QMenu(self.window)
@@ -551,8 +577,10 @@ class MineVoiceController:
         self.llm = OpenAICompatibleLLM(self.settings, self.keyring_store)
         self.agent_loop.llm = self.llm
         self.agent_loop.settings = self.settings
+        get_confirmation_coordinator().set_safety_mode(self.settings.safety_mode)
         self.gemini_live.stop_all()
         self.gemini_live.settings = self.settings
+        self._prewarm_runtime_async()
 
     def open_settings(self, section: str = "model", *, first_run_mode: bool = False) -> None:
         """Open the single unified minimal control hub (switching section if already open)."""
@@ -607,10 +635,50 @@ class MineVoiceController:
             self._dictate_next = False
             threading.Thread(target=lambda: type_text(text), daemon=True).start()
             return
-        if self.settings.is_live_audio_mode():
-            self.gemini_live.send_text(text)
+        if not self.settings.is_live_audio_mode():
+            threading.Thread(
+                target=self._run_fast_or_agent_turn_bg, args=(text,), daemon=True
+            ).start()
             return
-        threading.Thread(target=self._run_agent_turn_bg, args=(text,), daemon=True).start()
+        self.gemini_live.send_text(text)
+
+    def _run_fast_or_agent_turn_bg(self, text: str) -> None:
+        from minevoice.tools.registry import ToolContext
+
+        ctx = ToolContext(
+            cancel_event=self.agent_loop._cancel_event,
+            on_progress=lambda msg: self.event_bus.emit(EventType.TOOL_PROGRESS, message=msg),
+            settings=self.settings,
+            db=self.db,
+            llm=self.llm,
+        )
+        fast = execute_fast_local_command(text, registry=self.registry, ctx=ctx)
+        if fast is not None:
+            match, result = fast
+            self.event_bus.emit(EventType.USER_MESSAGE, text=text.strip())
+            self.event_bus.emit(
+                EventType.TOOL_START,
+                name=match.tool_name,
+                args=str(match.arguments),
+                risk="read",
+            )
+            reply = result.output or "انجام شد."
+            self.db.add_message(self.agent_loop.session_id, "user", text.strip())
+            self.db.add_message(self.agent_loop.session_id, "assistant", reply)
+            self.db.log_audit(
+                tool_name=match.tool_name,
+                args=match.arguments,
+                risk="read",
+                approved=True,
+                status="ok",
+                output_summary=reply,
+            )
+            self.event_bus.emit(EventType.TOOL_END, name=match.tool_name, ok=True, summary=reply)
+            self.event_bus.emit(EventType.AGENT_RESPONSE, text=reply)
+            self.event_bus.emit(EventType.STATE_CHANGED, state="idle")
+            self._speak_async(reply)
+            return
+        self._run_agent_turn_bg(text)
 
     def _handle_live_voice_utterance(self, utterance: str) -> bool:
         """Route live spoken transcript fragments safely to the Qt GUI thread."""
@@ -665,7 +733,7 @@ class MineVoiceController:
         threading.Thread(target=_run, daemon=True).start()
 
     def _schedule_resume_rest_listening(self) -> None:
-        QTimer.singleShot(150, self._resume_rest_listening_if_needed)
+        QTimer.singleShot(60, self._resume_rest_listening_if_needed)
 
     def _resume_rest_listening_if_needed(self) -> None:
         if (
@@ -751,16 +819,25 @@ class MineVoiceController:
             self.event_bus.emit(EventType.STATE_CHANGED, state="idle")
 
     def _transcribe_and_dispatch(self, pcm: bytes) -> None:
-        if not self.stt.is_loaded():
+        will_try_cloud = self.settings.stt_mode in ("auto", "cloud") and bool(
+            self.keyring_store.get_api_key("gemini")
+            or self.keyring_store.get_api_key("gemini_live")
+            or self.keyring_store.get_api_key("openai")
+        )
+        if not will_try_cloud and not self.stt.is_loaded():
             self.event_bus.emit(
                 EventType.STT_PARTIAL,
-                text="در حال بارگذاری مدل گفتار (بار اول ممکن است دانلود شود)…",
+                text="در حال بارگذاری مدل گفتار محلی…",
             )
         else:
             self.event_bus.emit(EventType.STT_PARTIAL, text="در حال تبدیل گفتار به متن…")
 
         final_text = ""
-        for chunk in self.stt.transcribe_stream(pcm):
+        for chunk in self.stt.transcribe_stream(
+            pcm,
+            settings=self.settings,
+            keyring_store=self.keyring_store,
+        ):
             if chunk.is_final:
                 final_text = chunk.text
                 self.event_bus.emit(EventType.STT_FINAL, text=final_text)

@@ -30,11 +30,11 @@ class VoiceActivityDetector:
         *,
         sample_rate: int = SAMPLE_RATE,
         frame_ms: int = FRAME_MS,
-        aggressiveness: int = 2,
-        silence_ms: int = 900,
-        min_speech_ms: int = 200,
+        aggressiveness: int = 1,
+        silence_ms: int = 480,
+        min_speech_ms: int = 160,
         max_utterance_ms: int = 30_000,
-        energy_threshold: float = 0.005,
+        energy_threshold: float = 0.003,
     ) -> None:
         if frame_ms not in (10, 20, 30):
             raise ValueError("frame_ms برای VAD باید ۱۰، ۲۰ یا ۳۰ میلی‌ثانیه باشد.")
@@ -95,7 +95,7 @@ class VoiceActivityDetector:
 
         if not self._in_speech:
             self._pre_roll.append(frame_pcm)
-            if len(self._pre_roll) > 8:
+            if len(self._pre_roll) > 12:
                 self._pre_roll.pop(0)
             if speech:
                 self._in_speech = True

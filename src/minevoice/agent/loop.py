@@ -18,6 +18,7 @@ from minevoice.safety import (
     check_blacklist,
     get_confirmation_coordinator,
     requires_confirmation,
+    scoped_safety_mode,
 )
 from minevoice.store.db import MineVoiceDB
 from minevoice.tools.registry import ToolContext, ToolRegistry, ToolResult
@@ -69,7 +70,7 @@ class AgentLoop:
             profession_profile=self.settings.profession_profile,
         )
 
-        history = self.db.get_messages(self.session_id, limit=30)
+        history = self.db.get_messages(self.session_id, limit=18)
         summary_notes: list[str] = []
         raw_turns: list[dict[str, Any]] = []
         for msg in history:
@@ -134,7 +135,11 @@ class AgentLoop:
             messages = self._build_messages(cleaned)
             self.db.add_message(self.session_id, "user", cleaned)
 
-            tool_schemas = self.registry.openai_tools()
+            tool_schemas = self.registry.openai_tools_for_query(
+                cleaned,
+                profession_profile=self.settings.profession_profile,
+                compact=True,
+            )
             ctx = ToolContext(
                 cancel_event=self._cancel_event,
                 on_progress=lambda msg: self._emit(EventType.TOOL_PROGRESS, message=msg),
@@ -212,7 +217,9 @@ class AgentLoop:
                     final_text = "تعداد مراحل مجاز این کار به پایان رسید؛ اگر لازم است ادامه بدهم دوباره بگویید."
                     self.db.add_message(self.session_id, "assistant", final_text)
 
-                self.db.compact_session(self.session_id)
+                threading.Thread(
+                    target=lambda: self.db.compact_session(self.session_id), daemon=True
+                ).start()
             except Exception as exc:
                 logger.exception("AgentLoop error")
                 final_text = f"در انجام درخواست خطا رخ داد: {exc}"
@@ -280,7 +287,8 @@ class AgentLoop:
                 return result
 
         self._emit(EventType.TOOL_START, name=tool_name, args=raw_arguments, risk=spec.risk)
-        result = self.registry.execute(tool_name, raw_arguments, ctx=ctx)
+        with scoped_safety_mode(self.settings.safety_mode):
+            result = self.registry.execute(tool_name, raw_arguments, ctx=ctx)
         self.db.log_audit(
             tool_name=tool_name,
             args=raw_arguments,

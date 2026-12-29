@@ -189,7 +189,7 @@ def _restore_external_focus_if_minevoice() -> None:
     target = get_target_external_hwnd()
     if target:
         _focus_hwnd(target)
-        time.sleep(0.08)
+        time.sleep(0.04)
 
 
 def _get_active_window_rect() -> dict[str, int] | None:
@@ -303,12 +303,12 @@ def type_unicode_with_clipboard_restore(
                     paste_fn()
                 elif sys.platform == "win32":
                     _send_combo_vks(parse_key_sequence("ctrl+v"))
-                    time.sleep(0.14 + min(0.45, len(chunk) / 4000.0))
+                    time.sleep(0.06 + min(0.22, len(chunk) / 8000.0))
             return "clipboard"
         finally:
             if previous_cb != chunks[-1]:
                 with contextlib.suppress(Exception):
-                    time.sleep(0.08)
+                    time.sleep(0.04)
                     set_cb(previous_cb)
 
     unicode_fallback_fn(text)

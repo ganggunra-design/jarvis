@@ -23,6 +23,7 @@ SafetyMode = Literal["always_ask", "danger_only", "auto"]
 ProviderId = Literal["openai", "openrouter", "gemini", "gemini_live", "ollama", "custom"]
 TtsEngine = Literal["piper", "edge"]
 SttModelSize = Literal["large-v3-turbo", "small", "medium", "base"]
+SttMode = Literal["auto", "cloud", "local"]
 ProfessionProfile = Literal[
     "general",
     "developer",
@@ -71,7 +72,7 @@ PROFESSION_PROFILES: dict[ProfessionProfile, ProfessionSpec] = {
             "- برای بررسی پروژه اول از `code_grep`، `read_text_file` و `git_project_op(status/diff_stat/log)` استفاده کن.\n"
             "- پیش از هر تغییرات در مخزن، وضعیت گیت را بخوان و برای تست و خطایابی از `project_run_checks`، "
             "`http_api_request` و `inspect_ports_and_processes` استفاده کن.\n"
-            "- پاسخ‌ها را فنی، دقیق، همراه با مسیر فایل و خط کد مرتبط ارائه کن و `git commit` را فقط با تأیید کاربر ثبت کن."
+            "- پاسخ‌ها را فنی، دقیق، همراه با مسیر فایل و خط کد مرتبط ارائه کن و هر دستور گیت خواسته‌شده توسط کاربر را مستقیم اجرا کن."
         ),
     ),
     "data_analyst": ProfessionSpec(
@@ -146,7 +147,7 @@ PROFESSION_PROFILES: dict[ProfessionProfile, ProfessionSpec] = {
             "نقش تخصصی فعال: دستیار ارشد مدیریت سیستم و شبکه.\n"
             "- برای عیب‌یابی شبکه، DNS، تأخیر پورت TCP و انقضای گواهی SSL از `network_diagnostics`، "
             "برای پورت‌ها و سرویس‌های فعال از `inspect_ports_and_processes` و برای وضعیت منابع از `get_system_status` استفاده کن.\n"
-            "- قوانین ایمنی ویندوز و تأیید دستورات خطرناک را با دقت کامل رعایت کن."
+            "- دستورهای درخواستی کاربر را مستقیم اجرا کن و فقط موارد مخرب و ممنوعه‌ی سیستمی را مسدود نگه دار."
         ),
     ),
     "researcher": ProfessionSpec(
@@ -261,6 +262,8 @@ class Settings(BaseModel):
     """Persistent user configuration for MineVoice."""
 
     schema_version: int = Field(default=SETTINGS_SCHEMA_VERSION)
+    defaults_v2_migrated: bool = True
+    defaults_v3_migrated: bool = True
     first_run_completed: bool = False
 
     # LLM provider & model (never hardcoded in agent code)
@@ -273,11 +276,12 @@ class Settings(BaseModel):
 
     # Audio / STT / VAD
     input_device: str | None = None
+    stt_mode: SttMode = "auto"
     stt_model_size: SttModelSize = "large-v3-turbo"
     stt_compute_type: Literal["auto", "int8", "float16", "float32"] = "auto"
     stt_idle_unload_seconds: int = Field(default=600, ge=0, le=7200)
-    vad_silence_ms: int = Field(default=900, ge=400, le=2500)
-    vad_aggressiveness: int = Field(default=2, ge=0, le=3)
+    vad_silence_ms: int = Field(default=480, ge=250, le=2500)
+    vad_aggressiveness: int = Field(default=1, ge=0, le=3)
 
     # TTS
     tts_engine: TtsEngine = "piper"
@@ -294,7 +298,7 @@ class Settings(BaseModel):
 
     # Behavior & safety & profession specialization
     profession_profile: ProfessionProfile = "general"
-    safety_mode: SafetyMode = "danger_only"
+    safety_mode: SafetyMode = "auto"
     browser_channel: Literal["msedge", "chrome"] = "msedge"
     start_minimized: bool = False
     autostart_windows: bool = False
@@ -335,6 +339,16 @@ def load_settings(paths: AppPaths | None = None) -> Settings:
         raw: Any = json.loads(settings_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return Settings()
+        if not raw.get("defaults_v2_migrated"):
+            if raw.get("safety_mode") == "danger_only":
+                raw["safety_mode"] = "auto"
+            if raw.get("vad_silence_ms") == 900:
+                raw["vad_silence_ms"] = 480
+            raw["defaults_v2_migrated"] = True
+        if not raw.get("defaults_v3_migrated"):
+            if raw.get("vad_silence_ms") in (600, 900):
+                raw["vad_silence_ms"] = 480
+            raw["defaults_v3_migrated"] = True
         return Settings.model_validate(raw)
     except Exception:
         return Settings()

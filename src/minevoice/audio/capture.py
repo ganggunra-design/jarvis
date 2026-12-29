@@ -18,6 +18,9 @@ CHANNELS = 1
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 320 samples per 20ms frame
 
+_DEVICE_RATE_CACHE: dict[int | None, int] = {}
+_DEVICE_CACHE_LOCK = threading.Lock()
+
 
 @dataclass(frozen=True, slots=True)
 class AudioInputDevice:
@@ -109,10 +112,14 @@ class AudioCapturer:
         self._stop_event.clear()
         device_idx = resolve_input_device_index(self.device_name)
 
-        open_rate = self.sample_rate
-        open_block = self.frame_samples
+        with _DEVICE_CACHE_LOCK:
+            open_rate = _DEVICE_RATE_CACHE.get(device_idx, self.sample_rate)
+        open_block = max(1, int(round(open_rate * self.frame_ms / 1000)))
 
         def _make_callback(src_rate: int) -> Any:
+            carry = bytearray()
+            frame_bytes = self.frame_samples * 2
+
             def _callback(
                 indata: bytes,
                 _frames: int,
@@ -126,25 +133,54 @@ class AudioCapturer:
                 raw_bytes = bytes(indata)
                 if src_rate != self.sample_rate and raw_bytes:
                     arr = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32)
-                    target_len = max(1, int(round(arr.size * (self.sample_rate / float(src_rate)))))
-                    resampled = np.interp(
-                        np.linspace(0, max(0, arr.size - 1), target_len),
-                        np.arange(arr.size),
-                        arr,
-                    )
-                    chunk = np.clip(np.rint(resampled), -32768, 32767).astype(np.int16).tobytes()
+                    # Anti-aliasing decimation / box filter when downsampling from 44.1/48/96kHz
+                    if src_rate > self.sample_rate:
+                        decim = max(2, int(src_rate // self.sample_rate))
+                        usable = (arr.size // decim) * decim
+                        if usable >= decim and abs((src_rate / decim) - self.sample_rate) <= 400:
+                            arr = arr[:usable].reshape(-1, decim).mean(axis=1)
+                            chunk = np.clip(np.rint(arr), -32768, 32767).astype(np.int16).tobytes()
+                        else:
+                            # Mild 3-tap low-pass prior to interpolation (44.1kHz -> 16kHz)
+                            if arr.size >= 3:
+                                padded = np.pad(arr, 1, mode="edge")
+                                arr = 0.25 * padded[:-2] + 0.5 * padded[1:-1] + 0.25 * padded[2:]
+                            target_len = max(
+                                1, int(round(arr.size * (self.sample_rate / float(src_rate))))
+                            )
+                            resampled = np.interp(
+                                np.linspace(0, max(0, arr.size - 1), target_len),
+                                np.arange(arr.size),
+                                arr,
+                            )
+                            chunk = (
+                                np.clip(np.rint(resampled), -32768, 32767)
+                                .astype(np.int16)
+                                .tobytes()
+                            )
+                    else:
+                        target_len = max(
+                            1, int(round(arr.size * (self.sample_rate / float(src_rate))))
+                        )
+                        resampled = np.interp(
+                            np.linspace(0, max(0, arr.size - 1), target_len),
+                            np.arange(arr.size),
+                            arr,
+                        )
+                        chunk = (
+                            np.clip(np.rint(resampled), -32768, 32767).astype(np.int16).tobytes()
+                        )
                 else:
                     chunk = raw_bytes
 
-                if self.on_level is not None:
+                if self.on_level is not None and chunk:
                     self.on_level(compute_rms_level(chunk))
 
-                # Slice into exact 20ms frame_samples*2 chunks so VAD always sees uniform frames
-                frame_bytes = self.frame_samples * 2
-                for offset in range(0, len(chunk), frame_bytes):
-                    piece = chunk[offset : offset + frame_bytes]
-                    if len(piece) < frame_bytes:
-                        continue
+                # Carry over leftover bytes instead of dropping trailing audio between callbacks
+                carry.extend(chunk)
+                while len(carry) >= frame_bytes:
+                    piece = bytes(carry[:frame_bytes])
+                    del carry[:frame_bytes]
                     try:
                         self._queue.put_nowait(piece)
                     except queue.Full:
@@ -165,6 +201,8 @@ class AudioCapturer:
                 dtype="int16",
                 callback=_make_callback(open_rate),
             )
+            with _DEVICE_CACHE_LOCK:
+                _DEVICE_RATE_CACHE[device_idx] = open_rate
         except Exception as exc:
             dev_info = sd.query_devices(device_idx, "input")
             fallback_rate = int(round(float(dev_info.get("default_samplerate", 48000))))
@@ -184,6 +222,8 @@ class AudioCapturer:
                 dtype="int16",
                 callback=_make_callback(fallback_rate),
             )
+            with _DEVICE_CACHE_LOCK:
+                _DEVICE_RATE_CACHE[device_idx] = fallback_rate
         self._stream.start()
 
     def read_frame(self, timeout: float = 0.1) -> bytes | None:

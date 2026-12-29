@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import inspect
 import json
 import logging
@@ -92,18 +93,28 @@ class ToolSpec:
     args_model: type[BaseModel]
     func: Callable[..., Any]
     takes_context: bool = False
+    _cached_compact_schema: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    _cached_full_schema: dict[str, Any] | None = field(default=None, init=False, repr=False)
 
-    def openai_schema(self) -> dict[str, Any]:
-        """Export OpenAI-compatible function calling schema."""
+    def openai_schema(self, *, compact: bool = True) -> dict[str, Any]:
+        """Export OpenAI-compatible function calling schema (cached)."""
+        if compact and self._cached_compact_schema is not None:
+            return self._cached_compact_schema
+        if not compact and self._cached_full_schema is not None:
+            return self._cached_full_schema
+
         raw_schema = _sanitize_json_schema(self.args_model.model_json_schema())
         if not isinstance(raw_schema, dict):
             raw_schema = {"type": "object", "properties": {}}
         raw_schema.setdefault("type", "object")
         raw_schema.setdefault("properties", {})
-        description = self.description_en
-        if self.description_fa:
-            description = f"{self.description_en} ({self.description_fa})"
-        return {
+        if compact:
+            description = self.description_en.strip() or self.description_fa.strip()
+        else:
+            description = self.description_en
+            if self.description_fa:
+                description = f"{self.description_en} ({self.description_fa})"
+        built = {
             "type": "function",
             "function": {
                 "name": self.name,
@@ -111,6 +122,11 @@ class ToolSpec:
                 "parameters": raw_schema,
             },
         }
+        if compact:
+            self._cached_compact_schema = built
+        else:
+            self._cached_full_schema = built
+        return built
 
 
 def _build_args_model(func: Callable[..., Any], tool_name: str) -> tuple[type[BaseModel], bool]:
@@ -167,6 +183,75 @@ def tool(
     return decorator
 
 
+_CORE_TOOL_TAGS = frozenset(
+    {
+        "apps",
+        "browser",
+        "files",
+        "installers",
+        "media",
+        "memory",
+        "profile",
+        "reminders",
+        "system",
+        "uia",
+        "web",
+        "windows",
+        "context",
+        "zero-vision",
+    }
+)
+
+_PROFILE_EXTRA_TAGS: dict[str, tuple[str, ...]] = {
+    "developer": ("developer", "git", "code", "api", "shell"),
+    "data_analyst": ("data", "excel", "finance", "sqlite", "calendar", "documents"),
+    "office_docs": ("documents", "writing", "calendar", "docx", "pdf"),
+    "designer": ("media_pro", "image", "screen", "computer"),
+    "sysadmin": ("network", "developer", "shell", "process"),
+    "researcher": ("web", "documents", "data", "writing"),
+}
+
+_QUERY_TAG_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        (
+            "اکسل",
+            "جدول",
+            "csv",
+            "xlsx",
+            "sql",
+            "داده",
+            "آمار",
+            "فروش",
+            "تاریخ",
+            "شمسی",
+            "پیوت",
+            "excel",
+        ),
+        ("data", "excel", "sqlite", "calendar"),
+    ),
+    (
+        ("ورد", "مقاله", "نامه", "گزارش", "متن", "pdf", "docx", "بنویس", "قرارداد", "word", "تایپ"),
+        ("documents", "writing", "calendar"),
+    ),
+    (
+        ("گیت", "کد", "پروژه", "تست", "برنامه", "api", "پورت", "git", "python", "debug", "کامیت"),
+        ("developer", "shell", "network"),
+    ),
+    (
+        ("عکس", "تصویر", "سایز", "لوگو", "webp", "png", "اسکرین", "کلیک", "موس", "پنجره"),
+        ("image", "screen", "computer"),
+    ),
+    (
+        ("شبکه", "اینترنت", "پینگ", "پورت", "dns", "ssl", "پاورشل", "دستور", "cmd", "terminal"),
+        ("network", "shell", "developer"),
+    ),
+)
+
+_SHARED_TOOL_POOL = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="MineVoiceTool"
+)
+
+
 class ToolRegistry:
     """Registry storing all active tools and executing them safely with timeouts."""
 
@@ -197,9 +282,46 @@ class ToolRegistry:
         """Return all registered tool specifications."""
         return list(self._tools.values())
 
-    def openai_tools(self) -> list[dict[str, Any]]:
+    def openai_tools(self, *, compact: bool = True) -> list[dict[str, Any]]:
         """Return OpenAI tool schemas for every registered tool."""
-        return [spec.openai_schema() for spec in self._tools.values()]
+        return [spec.openai_schema(compact=compact) for spec in self._tools.values()]
+
+    def openai_tools_for_query(
+        self,
+        query: str,
+        *,
+        profession_profile: str = "general",
+        compact: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Select core + profession + intent-matched tool schemas to keep LLM latency low."""
+        all_specs = list(self._tools.values())
+        if len(all_specs) <= 45:
+            return [spec.openai_schema(compact=compact) for spec in all_specs]
+
+        allowed_tags: set[str] = set(_CORE_TOOL_TAGS)
+        allowed_tags.update(_PROFILE_EXTRA_TAGS.get(profession_profile, ()))
+        lowered = query.lower()
+        for keywords, matched_tags in _QUERY_TAG_HINTS:
+            if any(kw in lowered for kw in keywords):
+                allowed_tags.update(matched_tags)
+
+        selected: list[dict[str, Any]] = []
+        for spec in all_specs:
+            if (
+                spec.name
+                in (
+                    "ask_user",
+                    "run_powershell",
+                    "dictate",
+                    "press_keys",
+                    "type_text",
+                    "describe_screen",
+                )
+                or any(tag in allowed_tags for tag in spec.tags)
+                or spec.name.replace("_", " ") in lowered
+            ):
+                selected.append(spec.openai_schema(compact=compact))
+        return selected or self.openai_tools(compact=compact)
 
     def validate_all_schemas(self) -> list[str]:
         """Validate every tool JSON schema; returns list of error strings (empty = valid)."""
@@ -256,27 +378,30 @@ class ToolRegistry:
             kwargs["ctx"] = exec_ctx
 
         start = time.monotonic()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(spec.func, **kwargs)
-            deadline = start + spec.timeout_sec
-            while not future.done():
-                if exec_ctx.is_cancelled:
-                    future.cancel()
-                    return ToolResult(ok=False, output="", error=f"اجرای ابزار {name} لغو شد.")
-                if time.monotonic() >= deadline:
-                    future.cancel()
-                    return ToolResult(
-                        ok=False,
-                        output="",
-                        error=f"مهلت زمانی ابزار {name} ({spec.timeout_sec:.0f} ثانیه) تمام شد.",
-                    )
-                time.sleep(0.05)
+        ctx_copy = contextvars.copy_context()
+        done_ev = threading.Event()
+        future = _SHARED_TOOL_POOL.submit(ctx_copy.run, spec.func, **kwargs)
+        future.add_done_callback(lambda _f: done_ev.set())
+        deadline = start + spec.timeout_sec
+        while not done_ev.is_set():
+            if exec_ctx.is_cancelled:
+                future.cancel()
+                return ToolResult(ok=False, output="", error=f"اجرای ابزار {name} لغو شد.")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                future.cancel()
+                return ToolResult(
+                    ok=False,
+                    output="",
+                    error=f"مهلت زمانی ابزار {name} ({spec.timeout_sec:.0f} ثانیه) تمام شد.",
+                )
+            done_ev.wait(timeout=min(0.1, remaining))
 
-            try:
-                raw_out = future.result()
-            except Exception as exc:
-                logger.exception("Tool %s failed", name)
-                return ToolResult(ok=False, output="", error=f"خطا در اجرای {name}: {exc}")
+        try:
+            raw_out = future.result()
+        except Exception as exc:
+            logger.exception("Tool %s failed", name)
+            return ToolResult(ok=False, output="", error=f"خطا در اجرای {name}: {exc}")
 
         if isinstance(raw_out, ToolResult):
             return raw_out

@@ -393,11 +393,16 @@ class SettingsDialog(QDialog):
         self.mic_level_bar = QProgressBar(tab)
         self.mic_level_bar.setRange(0, 100)
 
+        self.stt_mode_combo = QComboBox(tab)
+        self.stt_mode_combo.addItem("هوشمند (ابری سریع در صورت وجود کلید + آفلاین)", "auto")
+        self.stt_mode_combo.addItem("فقط آفلاین محلی (Whisper)", "local")
+        self.stt_mode_combo.addItem("فقط ابری سریع (Gemini / OpenAI)", "cloud")
+
         self.stt_size_combo = QComboBox(tab)
         for sz in ("large-v3-turbo", "small", "medium", "base"):
             self.stt_size_combo.addItem(sz, sz)
         self.stt_hint_label = QLabel(
-            "اگر از Gemini Live استفاده می‌کنید نیازی به مدل محلی Whisper/Piper نیست.",
+            "در حالت Gemini Live صدا مستقیم پردازش می‌شود؛ در حالت عادی گزینه‌ی «هوشمند» سریع‌ترین و دقیق‌ترین تشخیص فارسی را دارد.",
             tab,
         )
         self.stt_hint_label.setWordWrap(True)
@@ -429,6 +434,7 @@ class SettingsDialog(QDialog):
 
         form.addRow("میکروفون:", mic_row)
         form.addRow("سطح صدا:", self.mic_level_bar)
+        form.addRow("روش تبدیل گفتار:", self.stt_mode_combo)
         form.addRow("مدل گفتار محلی (STT):", self.stt_size_combo)
         form.addRow("", self.stt_hint_label)
         form.addRow("موتور صحبت محلی (TTS):", self.tts_engine_combo)
@@ -480,9 +486,11 @@ class SettingsDialog(QDialog):
             self.profession_combo.addItem(spec.label_fa, prof_id)
 
         self.safety_combo = QComboBox(tab)
-        self.safety_combo.addItem("فقط کارهای خطرناک (پیشنهادی)", "danger_only")
+        self.safety_combo.addItem(
+            "اجرای مستقیم دستورهای کاربر (پیشنهادی — بدون اجازه گرفتن)", "auto"
+        )
+        self.safety_combo.addItem("تأیید فقط برای نصب و حذف", "danger_only")
         self.safety_combo.addItem("همیشه بپرس", "always_ask")
-        self.safety_combo.addItem("خودکار (فهرست سیاه همچنان مسدود است)", "auto")
 
         self.autostart_chk = QCheckBox("اجرای خودکار هنگام ورود به ویندوز", tab)
         self.minimized_chk = QCheckBox("شروع مخفی در سینی سیستم", tab)
@@ -543,6 +551,9 @@ class SettingsDialog(QDialog):
         mic_idx = self.mic_combo.findData(self.settings.input_device or "")
         if mic_idx >= 0:
             self.mic_combo.setCurrentIndex(mic_idx)
+        stt_mode_idx = self.stt_mode_combo.findData(self.settings.stt_mode)
+        if stt_mode_idx >= 0:
+            self.stt_mode_combo.setCurrentIndex(stt_mode_idx)
         stt_idx = self.stt_size_combo.findData(self.settings.stt_model_size)
         if stt_idx >= 0:
             self.stt_size_combo.setCurrentIndex(stt_idx)
@@ -687,6 +698,7 @@ class SettingsDialog(QDialog):
             self.api_key_edit.clear()
 
         self.settings.input_device = self.mic_combo.currentData() or None
+        self.settings.stt_mode = self.stt_mode_combo.currentData() or "auto"
         self.settings.stt_model_size = self.stt_size_combo.currentData()
         self.settings.tts_engine = self.tts_engine_combo.currentData()
         self.settings.piper_voice = self.piper_voice_combo.currentData()

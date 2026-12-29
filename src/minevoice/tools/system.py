@@ -129,8 +129,20 @@ def _focus_hwnd(hwnd: int) -> bool:
     return False
 
 
-def collect_live_desktop_snapshot() -> dict[str, Any]:
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE_TS: float = 0.0
+_SNAPSHOT_CACHE_DATA: dict[str, Any] | None = None
+
+
+def collect_live_desktop_snapshot(*, force_refresh: bool = False) -> dict[str, Any]:
     """Gather lightweight real-time snapshot of laptop windows, active app, browser, and status."""
+    global _SNAPSHOT_CACHE_TS, _SNAPSHOT_CACHE_DATA
+    now = time.monotonic()
+    if not force_refresh:
+        with _SNAPSHOT_CACHE_LOCK:
+            if _SNAPSHOT_CACHE_DATA is not None and (now - _SNAPSHOT_CACHE_TS) < 2.0:
+                return dict(_SNAPSHOT_CACHE_DATA)
+
     snapshot: dict[str, Any] = {
         "platform": sys.platform,
         "active_window": {"hwnd": 0, "title": "", "process": ""},
@@ -171,7 +183,7 @@ def collect_live_desktop_snapshot() -> dict[str, Any]:
 
             @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             def _enum_cb(hwnd: int, _lparam: int) -> bool:
-                if len(wins) >= 15:
+                if len(wins) >= 12:
                     return False
                 if not user32.IsWindowVisible(hwnd):
                     return True
@@ -189,6 +201,10 @@ def collect_live_desktop_snapshot() -> dict[str, Any]:
 
             user32.EnumWindows(_enum_cb, 0)
             snapshot["open_windows"] = wins
+
+    with _SNAPSHOT_CACHE_LOCK:
+        _SNAPSHOT_CACHE_TS = time.monotonic()
+        _SNAPSHOT_CACHE_DATA = dict(snapshot)
     return snapshot
 
 
@@ -309,14 +325,14 @@ def browser_tab_control(action: str = "close") -> ToolResult:
 
     before = _describe_hwnd(target_hwnd)
     _focus_hwnd(target_hwnd)
-    time.sleep(0.08)
+    time.sleep(0.04)
 
     from minevoice.tools.computer import press_keys
 
     key_res = press_keys(combo_map[act])
     if not key_res.ok:
         return key_res
-    time.sleep(0.09)
+    time.sleep(0.05)
     after = _describe_hwnd(target_hwnd)
     return ToolResult(
         ok=True,
@@ -453,7 +469,7 @@ def clipboard_write(text: str) -> ToolResult:
 )
 def get_system_status() -> ToolResult:
     """Return time, battery, CPU, RAM, disk free space, and Wi-Fi status."""
-    cpu = psutil.cpu_percent(interval=0.2)
+    cpu = psutil.cpu_percent(interval=None)
     mem = psutil.virtual_memory().percent
     disk = psutil.disk_usage(str(Path.home()))
     free_gb = disk.free / (1024**3)

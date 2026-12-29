@@ -45,6 +45,10 @@ class BrowserManager:
             "headless": headless,
             "accept_downloads": True,
             "viewport": {"width": 1280, "height": 860},
+            "args": [
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+            ],
         }
         if channel:
             opts["channel"] = channel
@@ -276,18 +280,20 @@ def browser_google_search(
 
     def _op(page: Any) -> dict[str, Any]:
         page.goto(search_url, wait_until="domcontentloaded")
-        # Dismiss Google EU/region consent banner if presented
-        for consent_sel in (
-            "#L2AGLb",
-            "button:has-text('Accept all')",
-            "button:has-text('I agree')",
-        ):
-            with contextlib.suppress(Exception):
-                btn = page.locator(consent_sel).first
-                if btn.is_visible(timeout=800):
-                    btn.click(timeout=1500)
-                    page.wait_for_load_state("domcontentloaded", timeout=5000)
-                    break
+        # Instantly dismiss Google EU/region consent banner if already in DOM (0ms overhead)
+        with contextlib.suppress(Exception):
+            clicked_consent = page.evaluate(
+                """() => {
+                    const btn = document.querySelector('#L2AGLb') ||
+                        Array.from(document.querySelectorAll('button')).find(
+                            b => /^(Accept all|I agree|قبول همه)$/i.test((b.innerText || '').trim())
+                        );
+                    if (btn) { btn.click(); return true; }
+                    return false;
+                }"""
+            )
+            if clicked_consent:
+                page.wait_for_load_state("domcontentloaded", timeout=3500)
 
         results = page.eval_on_selector_all(
             "a h3, #search a:has(h3)",
@@ -569,9 +575,9 @@ def browser_click(text_or_selector: str, ctx: ToolContext | None = None) -> Tool
         loc = _resolve_browser_locator(page, target, for_fill=False)
         with contextlib.suppress(Exception):
             loc.scroll_into_view_if_needed(timeout=3_000)
-        loc.click(timeout=10_000)
+        loc.click(timeout=8_000)
         with contextlib.suppress(Exception):
-            page.wait_for_load_state("domcontentloaded", timeout=6_000)
+            page.wait_for_load_state("domcontentloaded", timeout=2_500)
         return {"title": page.title(), "url": page.url}
 
     try:
